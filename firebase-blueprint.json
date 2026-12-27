@@ -1,0 +1,160 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Registered Qalam Studio user profile metadata",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fullName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "email": { "type": "string", "format": "email", "minLength": 3, "maxLength": 160 },
+        "country": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "educationLevel": {
+          "type": "string",
+          "enum": ["High School", "Undergraduate", "Masters", "PhD / Researcher", "Working Professional", "Educator / Faculty"],
+          "minLength": 2,
+          "maxLength": 60
+        },
+        "institution": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "fullName", "email", "country", "educationLevel", "institution", "createdAt", "updatedAt"]
+    },
+    "UserPrivateBilling": {
+      "title": "UserPrivateBilling",
+      "description": "Owner-only PII address and preferred payment method details",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "address": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "preferredPaymentMethod": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "paymentAccountHint": { "type": "string", "minLength": 0, "maxLength": 120 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "address", "preferredPaymentMethod", "paymentAccountHint", "updatedAt"]
+    },
+    "UserEntitlement": {
+      "title": "UserEntitlement",
+      "description": "Admin-controlled subscription plan, AI quota, and 12-tool permissions for a user",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "planId": { "type": "string", "enum": ["free", "student", "research", "pro"] },
+        "accessStatus": { "type": "string", "enum": ["active", "suspended"] },
+        "toolOverrides": { "type": "array", "items": { "type": "string" } },
+        "blockedTools": { "type": "array", "items": { "type": "string" } },
+        "aiMonthlyLimit": { "type": "number" },
+        "customApiKeyAllowed": { "type": "boolean" },
+        "grantedBy": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "planId", "accessStatus", "toolOverrides", "blockedTools", "aiMonthlyLimit", "customApiKeyAllowed", "grantedBy", "updatedAt"]
+    },
+    "PaymentSubmission": {
+      "title": "PaymentSubmission",
+      "description": "Country-specific plan purchase payment record awaiting or receiving admin settlement verification",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userEmail": { "type": "string", "format": "email", "minLength": 3, "maxLength": 160 },
+        "userName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "planId": { "type": "string", "enum": ["student", "research", "pro"] },
+        "country": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "paymentMethod": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "currency": { "type": "string", "minLength": 2, "maxLength": 12 },
+        "amountDisplay": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "transactionRef": { "type": "string", "minLength": 3, "maxLength": 120 },
+        "payerAccountHint": { "type": "string", "minLength": 0, "maxLength": 120 },
+        "destinationBankLabel": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "adminNote": { "type": "string", "minLength": 0, "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "userId",
+        "userEmail",
+        "userName",
+        "planId",
+        "country",
+        "paymentMethod",
+        "currency",
+        "amountDisplay",
+        "transactionRef",
+        "payerAccountHint",
+        "destinationBankLabel",
+        "status",
+        "adminNote",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PayoutPublicSettings": {
+      "title": "PayoutPublicSettings",
+      "description": "Admin bank settlement instructions displayed on checkout by country",
+      "type": "object",
+      "properties": {
+        "accountTitle": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "bankName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "ibanOrAccount": { "type": "string", "minLength": 4, "maxLength": 80 },
+        "swiftOrRouting": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "pkMobileWallet": { "type": "string", "minLength": 0, "maxLength": 80 },
+        "pkRaastId": { "type": "string", "minLength": 0, "maxLength": 80 },
+        "intlHandle": { "type": "string", "minLength": 0, "maxLength": 120 },
+        "supportEmail": { "type": "string", "format": "email", "minLength": 3, "maxLength": 160 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "accountTitle",
+        "bankName",
+        "ibanOrAccount",
+        "swiftOrRouting",
+        "pkMobileWallet",
+        "pkRaastId",
+        "intlHandle",
+        "supportEmail",
+        "updatedAt"
+      ]
+    },
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Explicit admin membership document",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "minLength": 3, "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "User directory profile readable/writable only by owner or admin"
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivateBilling" },
+      "description": "Split private subcollection for user street address and payment account details"
+    },
+    "/entitlements/{userId}": {
+      "schema": { "$ref": "#/entities/UserEntitlement" },
+      "description": "Plan tier, AI quota, and per-tool permissions controlled by Admin"
+    },
+    "/payments/{paymentId}": {
+      "schema": { "$ref": "#/entities/PaymentSubmission" },
+      "description": "Country-specific plan purchase submissions routed to Admin bank settlement"
+    },
+    "/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/PayoutPublicSettings" },
+      "description": "Admin bank settlement instructions for checkout"
+    },
+    "/admins/{adminUid}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Explicit administrator privileges"
+    }
+  }
+}

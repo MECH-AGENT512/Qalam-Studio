@@ -1,0 +1,335 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net: Default Deny Everything
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Pillar 3: Hardened Global Primitives ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'enggsubhan51214@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidEmail(val) {
+      return val is string && val.size() >= 3 && val.size() <= 160 && val.matches('^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$');
+    }
+
+    function isValidPlanId(val) {
+      return val in ['free', 'student', 'research', 'pro'];
+    }
+
+    function isValidPaidPlanId(val) {
+      return val in ['student', 'research', 'pro'];
+    }
+
+    function isValidEducationLevel(val) {
+      return val in [
+        'High School',
+        'Undergraduate',
+        'Masters',
+        'PhD / Researcher',
+        'Working Professional',
+        'Educator / Faculty'
+      ];
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+          'uid', 'fullName', 'email', 'country', 'educationLevel', 'institution', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'fullName', 'email', 'country', 'educationLevel', 'institution', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && data.uid == userId
+        && data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 120
+        && isValidEmail(data.email)
+        && data.country is string && data.country.size() >= 2 && data.country.size() <= 80
+        && isValidEducationLevel(data.educationLevel)
+        && data.institution is string && data.institution.size() >= 1 && data.institution.size() <= 140
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPrivateBilling(data, userId) {
+      return data.keys().hasAll([
+          'uid', 'address', 'preferredPaymentMethod', 'paymentAccountHint', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'address', 'preferredPaymentMethod', 'paymentAccountHint', 'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && data.uid == userId
+        && data.address is string && data.address.size() >= 1 && data.address.size() <= 240
+        && data.preferredPaymentMethod is string && data.preferredPaymentMethod.size() >= 2 && data.preferredPaymentMethod.size() <= 80
+        && data.paymentAccountHint is string && data.paymentAccountHint.size() <= 120
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidEntitlement(data, userId) {
+      return data.keys().hasAll([
+          'uid', 'planId', 'accessStatus', 'toolOverrides', 'blockedTools',
+          'aiMonthlyLimit', 'customApiKeyAllowed', 'grantedBy', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'planId', 'accessStatus', 'toolOverrides', 'blockedTools',
+          'aiMonthlyLimit', 'customApiKeyAllowed', 'grantedBy', 'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && data.uid == userId
+        && isValidPlanId(data.planId)
+        && data.accessStatus in ['active', 'suspended']
+        && data.toolOverrides is list && data.toolOverrides.size() <= 12
+        && (data.toolOverrides.size() == 0 || data.toolOverrides[0] is string)
+        && data.blockedTools is list && data.blockedTools.size() <= 12
+        && (data.blockedTools.size() == 0 || data.blockedTools[0] is string)
+        && data.aiMonthlyLimit is number && data.aiMonthlyLimit >= 0 && data.aiMonthlyLimit <= 10000
+        && data.customApiKeyAllowed is bool
+        && data.grantedBy is string && data.grantedBy.size() >= 1 && data.grantedBy.size() <= 160
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPayment(data, paymentId) {
+      return data.keys().hasAll([
+          'id', 'userId', 'userEmail', 'userName', 'planId', 'country',
+          'paymentMethod', 'currency', 'amountDisplay', 'transactionRef',
+          'payerAccountHint', 'destinationBankLabel', 'status', 'adminNote',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'userId', 'userEmail', 'userName', 'planId', 'country',
+          'paymentMethod', 'currency', 'amountDisplay', 'transactionRef',
+          'payerAccountHint', 'destinationBankLabel', 'status', 'adminNote',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.id == paymentId
+        && isValidId(data.userId)
+        && isValidEmail(data.userEmail)
+        && data.userName is string && data.userName.size() >= 1 && data.userName.size() <= 120
+        && isValidPaidPlanId(data.planId)
+        && data.country is string && data.country.size() >= 2 && data.country.size() <= 80
+        && data.paymentMethod is string && data.paymentMethod.size() >= 2 && data.paymentMethod.size() <= 80
+        && data.currency is string && data.currency.size() >= 2 && data.currency.size() <= 12
+        && data.amountDisplay is string && data.amountDisplay.size() >= 1 && data.amountDisplay.size() <= 40
+        && data.transactionRef is string && data.transactionRef.size() >= 3 && data.transactionRef.size() <= 120
+        && data.payerAccountHint is string && data.payerAccountHint.size() <= 120
+        && data.destinationBankLabel is string && data.destinationBankLabel.size() >= 2 && data.destinationBankLabel.size() <= 160
+        && data.status in ['pending', 'approved', 'rejected']
+        && data.adminNote is string && data.adminNote.size() <= 300
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPayoutSettings(data) {
+      return data.keys().hasAll([
+          'accountTitle', 'bankName', 'ibanOrAccount', 'swiftOrRouting',
+          'pkMobileWallet', 'pkRaastId', 'intlHandle', 'supportEmail', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'accountTitle', 'bankName', 'ibanOrAccount', 'swiftOrRouting',
+          'pkMobileWallet', 'pkRaastId', 'intlHandle', 'supportEmail', 'updatedAt'
+        ])
+        && data.accountTitle is string && data.accountTitle.size() >= 2 && data.accountTitle.size() <= 120
+        && data.bankName is string && data.bankName.size() >= 2 && data.bankName.size() <= 120
+        && data.ibanOrAccount is string && data.ibanOrAccount.size() >= 4 && data.ibanOrAccount.size() <= 80
+        && data.swiftOrRouting is string && data.swiftOrRouting.size() >= 2 && data.swiftOrRouting.size() <= 40
+        && data.pkMobileWallet is string && data.pkMobileWallet.size() <= 80
+        && data.pkRaastId is string && data.pkRaastId.size() <= 80
+        && data.intlHandle is string && data.intlHandle.size() <= 120
+        && isValidEmail(data.supportEmail)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAdminRecord(data, adminUid) {
+      return data.keys().hasAll(['uid', 'email', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'email', 'createdAt'])
+        && isValidId(data.uid)
+        && data.uid == adminUid
+        && isValidEmail(data.email)
+        && data.createdAt is timestamp;
+    }
+
+    // 1. User Directory Profile
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+
+      allow create: if isValidId(userId)
+        && (isAdmin() || (isOwner(userId) && incoming().email == request.auth.token.email))
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly([
+            'fullName', 'country', 'educationLevel', 'institution', 'updatedAt'
+          ]))
+        );
+
+      allow delete: if isValidId(userId) && isAdmin();
+
+      // Master Gate: Split Private Subcollection for Address & Payment Details
+      match /private/{docId} {
+        allow get: if isValidId(userId) && isValidId(docId)
+          && (isOwner(userId) || isAdmin())
+          && exists(/databases/$(database)/documents/users/$(userId));
+        allow list: if false;
+
+        allow create: if isValidId(userId) && docId == 'billing'
+          && (isOwner(userId) || isAdmin())
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && isValidPrivateBilling(incoming(), userId)
+          && incoming().updatedAt == request.time;
+
+        allow update: if isValidId(userId) && docId == 'billing'
+          && (isOwner(userId) || isAdmin())
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && isValidPrivateBilling(incoming(), userId)
+          && incoming().uid == existing().uid
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'address', 'preferredPaymentMethod', 'paymentAccountHint', 'updatedAt'
+          ]);
+
+        allow delete: if isValidId(userId) && isValidId(docId) && isAdmin();
+      }
+    }
+
+    // 2. Plan Entitlements & Tool Permissions (Admin-Controlled)
+    match /entitlements/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+
+      allow create: if isValidId(userId)
+        && isValidEntitlement(incoming(), userId)
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            isOwner(userId)
+            && incoming().planId == 'free'
+            && incoming().accessStatus == 'active'
+            && incoming().toolOverrides.size() == 0
+            && incoming().blockedTools.size() == 0
+            && incoming().aiMonthlyLimit == 5
+            && incoming().customApiKeyAllowed == false
+            && incoming().grantedBy == 'self-signup'
+          )
+        );
+
+      allow update: if isValidId(userId)
+        && isAdmin()
+        && isValidEntitlement(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'planId', 'accessStatus', 'toolOverrides', 'blockedTools',
+          'aiMonthlyLimit', 'customApiKeyAllowed', 'grantedBy', 'updatedAt'
+        ]);
+
+      allow delete: if isValidId(userId) && isAdmin();
+    }
+
+    // 3. Country-Specific Payment Submissions
+    match /payments/{paymentId} {
+      allow get: if isValidId(paymentId) && (isAdmin() || (isVerifiedUser() && existing().userId == request.auth.uid));
+      allow list: if isAdmin() || (isVerifiedUser() && resource.data.userId == request.auth.uid);
+
+      allow create: if isValidId(paymentId)
+        && isVerifiedUser()
+        && isValidPayment(incoming(), paymentId)
+        && incoming().userId == request.auth.uid
+        && incoming().userEmail == request.auth.token.email
+        && incoming().status == 'pending'
+        && incoming().adminNote == ''
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+
+      allow update: if isValidId(paymentId)
+        && isAdmin()
+        && isValidPayment(incoming(), paymentId)
+        && incoming().id == existing().id
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'adminNote', 'updatedAt'
+        ]);
+
+      allow delete: if isValidId(paymentId) && isAdmin();
+    }
+
+    // 4. Admin Bank Payout Settlement Config
+    match /settings/{settingId} {
+      allow get: if isValidId(settingId) && settingId == 'payoutPublic' && isSignedIn();
+      allow list: if false;
+
+      allow create: if isValidId(settingId)
+        && settingId == 'payoutPublic'
+        && isAdmin()
+        && isValidPayoutSettings(incoming())
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(settingId)
+        && settingId == 'payoutPublic'
+        && isAdmin()
+        && isValidPayoutSettings(incoming())
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'accountTitle', 'bankName', 'ibanOrAccount', 'swiftOrRouting',
+          'pkMobileWallet', 'pkRaastId', 'intlHandle', 'supportEmail', 'updatedAt'
+        ]);
+
+      allow delete: if isValidId(settingId) && isAdmin();
+    }
+
+    // 5. Admins Directory
+    match /admins/{adminUid} {
+      allow get: if isValidId(adminUid) && (isOwner(adminUid) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(adminUid)
+        && isAdmin()
+        && isValidAdminRecord(incoming(), adminUid)
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(adminUid) && isAdmin();
+    }
+  }
+}

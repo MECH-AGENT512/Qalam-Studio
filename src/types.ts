@@ -82,6 +82,32 @@ export interface LectureResearch {
   citations: GroundingCitation[];
 }
 
+export interface PastedTextEntry {
+  id: string;
+  timestampSec: number;
+  source: string;
+  text: string;
+  createdAt: number;
+}
+
+export interface LecturePhotoItem {
+  id: string;
+  dataUrl?: string;
+  url?: string;
+  ocrText: string;
+  caption?: string;
+  capturedAt: number;
+  timestampSec: number;
+  enhanced?: boolean;
+}
+
+export interface SmartCleanNoteItem {
+  timeHint?: string;
+  topic: string;
+  points: string[];
+  explanation?: string;
+}
+
 export interface LectureRecord {
   id: string;
   title: string;
@@ -97,6 +123,29 @@ export interface LectureRecord {
   hasAudioBlob: boolean;
   keepAudioOffline?: boolean;
   audioFreedAt?: number;
+  // 5-in-1 Smart Recorder fields
+  hasVideoBlob?: boolean;
+  videoMimeType?: string;
+  videoBytes?: number;
+  videoStartOffsetSec?: number;
+  videoLink?: string;
+  audioLink?: string;
+  importedAudioName?: string;
+  importedAudioDurationSec?: number;
+  importedAudioMimeType?: string;
+  importedAudioBytes?: number;
+  hasImportedAudioBlob?: boolean;
+  importedAudioLink?: string;
+  importedTranscript?: string;
+  pastedEntries?: PastedTextEntry[];
+  photos?: LecturePhotoItem[];
+  photosLinks?: { url: string; ocrText: string; caption?: string; timestampSec?: number }[];
+  smartSummary?: string[];
+  cleanNotesPoints?: SmartCleanNoteItem[];
+  importantPoints?: string[];
+  homeworkSuggestions?: string[];
+  fullCleanNotesMarkdown?: string;
+  pageLink?: string;
   status: LectureStatus;
   errorMessage?: string;
   languageMode: LanguageMode;
@@ -107,6 +156,15 @@ export interface LectureRecord {
   quiz?: QuizQuestion[];
   research?: LectureResearch;
   quizAnswers?: Record<string, number>;
+}
+
+export interface MediaBlobRecord {
+  id: string; // e.g. `${lectureId}:video` | `${lectureId}:importedAudio`
+  lectureId: string;
+  kind: 'video' | 'importedAudio';
+  mimeType: string;
+  blob: Blob;
+  updatedAt: number;
 }
 
 export interface DailySubjectSnapshot {
@@ -197,3 +255,115 @@ export interface FlashcardItem {
   back: string;
   hint: string;
 }
+
+export type PlanId = 'free' | 'student' | 'research' | 'pro';
+
+export type PaidPlanId = 'student' | 'research' | 'pro';
+
+export type EducationLevel =
+  | 'High School'
+  | 'Undergraduate'
+  | 'Masters'
+  | 'PhD / Researcher'
+  | 'Working Professional'
+  | 'Educator / Faculty';
+
+export interface UserProfile {
+  uid: string;
+  fullName: string;
+  email: string;
+  country: string;
+  educationLevel: EducationLevel;
+  institution: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface UserPrivateBilling {
+  uid: string;
+  address: string;
+  preferredPaymentMethod: string;
+  paymentAccountHint: string;
+  updatedAt?: unknown;
+}
+
+export interface UserEntitlement {
+  uid: string;
+  planId: PlanId;
+  accessStatus: 'active' | 'suspended';
+  toolOverrides: ToolId[];
+  blockedTools: ToolId[];
+  aiMonthlyLimit: number;
+  customApiKeyAllowed: boolean;
+  grantedBy: string;
+  updatedAt?: unknown;
+}
+
+export interface PaymentSubmission {
+  id: string;
+  userId: string;
+  userEmail: string;
+  userName: string;
+  planId: PaidPlanId;
+  country: string;
+  paymentMethod: string;
+  currency: string;
+  amountDisplay: string;
+  transactionRef: string;
+  payerAccountHint: string;
+  destinationBankLabel: string;
+  status: 'pending' | 'approved' | 'rejected';
+  adminNote: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface PayoutPublicSettings {
+  accountTitle: string;
+  bankName: string;
+  ibanOrAccount: string;
+  swiftOrRouting: string;
+  pkMobileWallet: string;
+  pkRaastId: string;
+  intlHandle: string;
+  supportEmail: string;
+  updatedAt?: unknown;
+}
+
+export interface PlanDefinition {
+  id: PlanId;
+  name: string;
+  tagline: string;
+  usdMonthly: number;
+  pkrMonthly: number;
+  inrMonthly: number;
+  eurMonthly: number;
+  gbpMonthly: number;
+  aedMonthly: number;
+  geminiAccessLabel: string;
+  geminiModelTier: string;
+  aiMonthlyLimit: number;
+  liveSearchGrounding: boolean;
+  imageAnd3DAccess: boolean;
+  voiceBriefTts: boolean;
+  customApiKeySupport: boolean;
+  includedTools: ToolId[];
+  highlights: string[];
+}
+
+export interface CountryPaymentMethod {
+  id: string;
+  label: string;
+  railType: 'mobile-wallet' | 'instant-bank' | 'bank-transfer' | 'card' | 'digital-wallet';
+  settlementRoute: 'pk_wallet' | 'pk_raast' | 'bank_iban' | 'intl_handle';
+  instructions: string;
+}
+
+export interface CountryPaymentConfig {
+  country: string;
+  code: string;
+  currency: 'PKR' | 'INR' | 'USD' | 'GBP' | 'EUR' | 'AED';
+  currencySymbol: string;
+  methods: CountryPaymentMethod[];
+}
+

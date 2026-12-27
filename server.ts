@@ -1,6 +1,8 @@
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import dotenv from 'dotenv';
 import express from 'express';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -12,6 +14,541 @@ dotenv.config();
 const PORT = Number(process.env.PORT) || 3000;
 let rasterQuotaCooldownUntil = 0;
 let searchQuotaCooldownUntil = 0;
+
+function getSupabaseServer(): { client: SupabaseClient | null; bucket: string; configured: boolean } {
+  const url = (process.env.SUPABASE_URL || '').trim();
+  const key = (process.env.SUPABASE_ANON_KEY || '').trim();
+  const bucket = (process.env.SUPABASE_STORAGE_BUCKET || 'qalam-lectures').trim();
+  if (!url || !key) {
+    return { client: null, bucket, configured: false };
+  }
+  const client = createClient(url, key, {
+    auth: { persistSession: false, autoRefreshToken: false },
+  });
+  return { client, bucket, configured: true };
+}
+
+function isMissingTableError(err: { code?: string; message?: string } | null): boolean {
+  if (!err) return false;
+  const msg = `${err.code || ''} ${err.message || ''}`;
+  return (
+    msg.includes('PGRST205') ||
+    msg.includes('42P01') ||
+    msg.includes('does not exist') ||
+    msg.includes('Could not find the table')
+  );
+}
+
+const ADMIN_EMAIL = 'enggsubhan51214@gmail.com';
+const PLAN_INCLUDED_TOOLS: Record<string, string[]> = {
+  free: ['doc-summarizer', 'translator', 'flashcards'],
+  student: [
+    'image-to-writing',
+    'assignment-pdf',
+    'doc-summarizer',
+    'translator',
+    'voice-brief',
+    'flashcards',
+    'code-architect',
+    'pitch-builder',
+  ],
+  research: [
+    'image-to-writing',
+    'writing-to-image',
+    'research-newspaper',
+    'assignment-pdf',
+    'doc-summarizer',
+    'translator',
+    'voice-brief',
+    'flashcards',
+    'code-architect',
+    'pitch-builder',
+  ],
+  pro: [
+    'image-to-writing',
+    'writing-to-image',
+    '3d-concept',
+    'research-newspaper',
+    'assignment-pdf',
+    'doc-summarizer',
+    'translator',
+    'voice-brief',
+    'flashcards',
+    'code-architect',
+    'pitch-builder',
+    'pro-drafter',
+  ],
+};
+
+interface FirebaseAppletConfig {
+  projectId: string;
+  apiKey: string;
+  firestoreDatabaseId: string;
+}
+
+let cachedFirebaseConfig: FirebaseAppletConfig | null = null;
+function getFirebaseConfig(): FirebaseAppletConfig | null {
+  if (cachedFirebaseConfig) return cachedFirebaseConfig;
+  const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+  if (!fs.existsSync(cfgPath)) return null;
+  try {
+    cachedFirebaseConfig = JSON.parse(fs.readFileSync(cfgPath, 'utf-8')) as FirebaseAppletConfig;
+    return cachedFirebaseConfig;
+  } catch {
+    return null;
+  }
+}
+
+interface VerifiedEntitlementContext {
+  authenticated: boolean;
+  uid?: string;
+  email?: string;
+  isAdmin: boolean;
+  planId: string;
+  accessStatus: 'active' | 'suspended';
+  allowedTools: Set<string>;
+}
+
+// =========================================================================
+// HARDENED SERVER-SIDE AUTH, SESSIONS, ENTITLEMENTS & PAYOUT SETTINGS
+// =========================================================================
+const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+interface AuthAccount {
+  id: string;
+  email: string;
+  name: string;
+  passwordHash: string; // `${saltHex}:${scryptHex}`
+  planId: 'free' | 'student' | 'research' | 'pro';
+  country: string;
+  educationLevel: string;
+  institution: string;
+  paymentMethod: string;
+  accessStatus: 'active' | 'suspended';
+  toolOverrides: string[];
+  blockedTools: string[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+interface PayoutSettings {
+  accountTitle: string;
+  bankName: string;
+  ibanOrAccount: string;
+  supportEmail: string;
+}
+
+interface PaymentRecord {
+  id: string;
+  user_email: string;
+  user_name: string;
+  plan_name: string;
+  plan_id: 'student' | 'research' | 'pro';
+  tid: string;
+  sender_number: string;
+  status: 'Pending' | 'Approved' | 'Rejected';
+  country: string;
+  payment_method: string;
+  amount_display: string;
+  admin_note: string;
+  receipt_image?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+interface UserCloudBackup {
+  updatedAt: string;
+  subjects: Array<Record<string, unknown>>;
+  lectures: Array<Record<string, unknown>>;
+}
+
+const DEFAULT_PAYOUT_CONFIG: PayoutSettings = {
+  accountTitle: 'Engr. Subhan (Qalam Studio Admin)',
+  bankName: 'Configure Bank Name in Admin Console',
+  ibanOrAccount: 'PK00-XXXX-0000-0000-0000',
+  supportEmail: ADMIN_EMAIL,
+};
+
+const DATA_DIR = path.join(process.cwd(), '.qalam-data');
+const DATA_FILE = path.join(DATA_DIR, 'store.json');
+
+const authAccounts = new Map<string, AuthAccount>();
+const localPayments = new Map<string, PaymentRecord>();
+const userCloudBackups = new Map<string, UserCloudBackup>();
+const loginFailBuckets = new Map<string, { count: number; resetAt: number }>();
+let claimedAdminPasswordHash: string | null = null;
+let currentPayoutSettings: PayoutSettings = { ...DEFAULT_PAYOUT_CONFIG };
+
+function loadPersistedServerState(): void {
+  try {
+    if (!fs.existsSync(DATA_FILE)) return;
+    const raw = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')) as Record<string, unknown>;
+    if (typeof raw.claimedAdminPasswordHash === 'string' && raw.claimedAdminPasswordHash) {
+      claimedAdminPasswordHash = raw.claimedAdminPasswordHash;
+    }
+    if (raw.payoutSettings && typeof raw.payoutSettings === 'object') {
+      const ps = raw.payoutSettings as Record<string, unknown>;
+      currentPayoutSettings = {
+        accountTitle: String(ps.accountTitle || DEFAULT_PAYOUT_CONFIG.accountTitle).slice(0, 120),
+        bankName: String(ps.bankName || DEFAULT_PAYOUT_CONFIG.bankName).slice(0, 120),
+        ibanOrAccount: String(ps.ibanOrAccount || DEFAULT_PAYOUT_CONFIG.ibanOrAccount).slice(0, 80),
+        supportEmail: ADMIN_EMAIL,
+      };
+    }
+    if (Array.isArray(raw.accounts)) {
+      for (const a of raw.accounts as AuthAccount[]) {
+        if (a && a.email) authAccounts.set(String(a.email).toLowerCase(), a);
+      }
+    }
+    if (Array.isArray(raw.payments)) {
+      for (const p of raw.payments as PaymentRecord[]) {
+        if (p && p.id) localPayments.set(String(p.id), p);
+      }
+    }
+    if (raw.backups && typeof raw.backups === 'object') {
+      for (const [email, bk] of Object.entries(raw.backups as Record<string, UserCloudBackup>)) {
+        if (email && bk && Array.isArray(bk.subjects) && Array.isArray(bk.lectures)) {
+          userCloudBackups.set(email.toLowerCase(), bk);
+        }
+      }
+    }
+  } catch {
+    // ignore corrupt local store and start fresh safely
+  }
+}
+
+let persistTimer: NodeJS.Timeout | null = null;
+function schedulePersistServerState(): void {
+  if (persistTimer) return;
+  persistTimer = setTimeout(() => {
+    persistTimer = null;
+    try {
+      fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+      const payload = {
+        claimedAdminPasswordHash,
+        payoutSettings: currentPayoutSettings,
+        accounts: [...authAccounts.values()],
+        payments: [...localPayments.values()],
+        backups: Object.fromEntries(userCloudBackups.entries()),
+      };
+      const tmp = `${DATA_FILE}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(payload), { encoding: 'utf8', mode: 0o600 });
+      fs.renameSync(tmp, DATA_FILE);
+    } catch {
+      // non-fatal on read-only filesystems
+    }
+  }, 120);
+}
+
+loadPersistedServerState();
+
+function hashPassword(password: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+function verifyPassword(password: string, storedHash: string): boolean {
+  const [salt, expectedHex] = storedHash.split(':');
+  if (!salt || !expectedHex) return false;
+  const actualBuf = crypto.scryptSync(password, salt, 64);
+  const expectedBuf = Buffer.from(expectedHex, 'hex');
+  if (actualBuf.length !== expectedBuf.length) return false;
+  return crypto.timingSafeEqual(actualBuf, expectedBuf);
+}
+
+function verifyAdminEnvPasscode(input: string): boolean {
+  const configured = (process.env.ADMIN_PASSCODE || '').trim();
+  if (!configured) return false;
+  const a = Buffer.from(input);
+  const b = Buffer.from(configured);
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function isAdminConfigured(): boolean {
+  return Boolean((process.env.ADMIN_PASSCODE || '').trim() || claimedAdminPasswordHash);
+}
+
+function checkRateLimit(key: string): boolean {
+  const now = Date.now();
+  const bucket = loginFailBuckets.get(key);
+  if (!bucket || now > bucket.resetAt) return true;
+  return bucket.count < 10;
+}
+
+function recordAuthFailure(key: string): void {
+  const now = Date.now();
+  const bucket = loginFailBuckets.get(key);
+  if (!bucket || now > bucket.resetAt) {
+    loginFailBuckets.set(key, { count: 1, resetAt: now + 10 * 60 * 1000 });
+  } else {
+    bucket.count += 1;
+  }
+}
+
+function clearAuthFailure(key: string): void {
+  loginFailBuckets.delete(key);
+}
+
+function signSessionToken(payload: { uid: string; email: string; isAdmin: boolean }): string {
+  const body = Buffer.from(
+    JSON.stringify({
+      uid: payload.uid,
+      email: payload.email.toLowerCase(),
+      isAdmin: payload.isAdmin,
+      exp: Date.now() + SESSION_TTL_MS,
+    })
+  ).toString('base64url');
+  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(body).digest('base64url');
+  return `qs.${body}.${sig}`;
+}
+
+function verifySessionToken(token: string): { uid: string; email: string; isAdmin: boolean } | null {
+  if (!token.startsWith('qs.')) return null;
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  const [, body, sig] = parts;
+  const expected = crypto.createHmac('sha256', SESSION_SECRET).update(body).digest('base64url');
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as {
+      uid?: string;
+      email?: string;
+      isAdmin?: boolean;
+      exp?: number;
+    };
+    if (!parsed.uid || !parsed.email || !parsed.exp || Date.now() > parsed.exp) return null;
+    return { uid: parsed.uid, email: parsed.email.toLowerCase(), isAdmin: Boolean(parsed.isAdmin) };
+  } catch {
+    return null;
+  }
+}
+
+function normalizePlanId(raw: unknown): 'free' | 'student' | 'research' | 'pro' {
+  const s = String(raw || 'free').trim().toLowerCase();
+  if (s.includes('pro')) return 'pro';
+  if (s.includes('research')) return 'research';
+  if (s.includes('student')) return 'student';
+  return 'free';
+}
+
+function planLabel(planId: string): 'Free' | 'Student' | 'Research' | 'Pro' {
+  if (planId === 'pro') return 'Pro';
+  if (planId === 'research') return 'Research';
+  if (planId === 'student') return 'Student';
+  return 'Free';
+}
+
+function resolveAccountAllowedTools(acct: AuthAccount | null, isAdmin: boolean): string[] {
+  if (isAdmin) return [...PLAN_INCLUDED_TOOLS.pro];
+  if (!acct) return [...PLAN_INCLUDED_TOOLS.free];
+  if (acct.accessStatus === 'suspended') return [];
+  const allowed = new Set<string>(PLAN_INCLUDED_TOOLS[acct.planId] || PLAN_INCLUDED_TOOLS.free);
+  for (const t of acct.toolOverrides || []) allowed.add(t);
+  for (const b of acct.blockedTools || []) allowed.delete(b);
+  return [...allowed];
+}
+
+function toSafeUserDto(acct: AuthAccount) {
+  return {
+    id: acct.id,
+    email: acct.email,
+    name: acct.name,
+    planId: acct.planId,
+    planLabel: planLabel(acct.planId),
+    country: acct.country,
+    educationLevel: acct.educationLevel,
+    institution: acct.institution,
+    paymentMethod: acct.paymentMethod,
+    accessStatus: acct.accessStatus,
+    toolOverrides: acct.toolOverrides,
+    blockedTools: acct.blockedTools,
+    allowedTools: resolveAccountAllowedTools(acct, false),
+    isAdmin: false,
+    updatedAt: acct.updatedAt,
+  };
+}
+
+function parseFirestoreStringArray(field: unknown): string[] {
+  const arr = (field as { arrayValue?: { values?: { stringValue?: string }[] } })?.arrayValue?.values;
+  if (!Array.isArray(arr)) return [];
+  return arr.map((v) => v?.stringValue).filter((s): s is string => typeof s === 'string');
+}
+
+async function verifyCallerEntitlement(req: express.Request): Promise<
+  | { ok: true; ctx: VerifiedEntitlementContext }
+  | { ok: false; status: number; error: string }
+> {
+  const authHeader = String(req.headers.authorization || '');
+  if (!authHeader.startsWith('Bearer ')) {
+    return {
+      ok: true,
+      ctx: {
+        authenticated: false,
+        isAdmin: false,
+        planId: 'free',
+        accessStatus: 'active',
+        allowedTools: new Set(PLAN_INCLUDED_TOOLS.free),
+      },
+    };
+  }
+
+  const token = authHeader.slice(7).trim();
+  if (!token) {
+    return { ok: false, status: 401, error: 'Invalid authentication token.' };
+  }
+
+  // 1. Check server-signed Qalam Studio session token
+  if (token.startsWith('qs.')) {
+    const verified = verifySessionToken(token);
+    if (!verified) {
+      return { ok: false, status: 401, error: 'Session expired or invalid. Please sign in again.' };
+    }
+    if (verified.isAdmin && verified.email === ADMIN_EMAIL) {
+      return {
+        ok: true,
+        ctx: {
+          authenticated: true,
+          uid: verified.uid,
+          email: verified.email,
+          isAdmin: true,
+          planId: 'pro',
+          accessStatus: 'active',
+          allowedTools: new Set(PLAN_INCLUDED_TOOLS.pro),
+        },
+      };
+    }
+    const acct = authAccounts.get(verified.email) || null;
+    if (acct && acct.accessStatus === 'suspended') {
+      return { ok: false, status: 403, error: 'Your account access has been suspended by Admin.' };
+    }
+    const allowed = resolveAccountAllowedTools(acct, false);
+    return {
+      ok: true,
+      ctx: {
+        authenticated: true,
+        uid: acct?.id || verified.uid,
+        email: verified.email,
+        isAdmin: false,
+        planId: acct?.planId || 'free',
+        accessStatus: acct?.accessStatus || 'active',
+        allowedTools: new Set(allowed),
+      },
+    };
+  }
+
+  // 2. Fallback: Firebase ID token verification (keeps React web app working)
+  const idToken = token;
+  const cfg = getFirebaseConfig();
+  if (!idToken || !cfg?.apiKey) {
+    return { ok: false, status: 401, error: 'Invalid authentication token.' };
+  }
+
+  try {
+    const lookupRes = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(cfg.apiKey)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken }),
+      }
+    );
+    if (!lookupRes.ok) {
+      return { ok: false, status: 401, error: 'Session expired or invalid. Please sign in again.' };
+    }
+    const lookupJson = (await lookupRes.json()) as {
+      users?: { localId?: string; email?: string; emailVerified?: boolean }[];
+    };
+    const fbUser = lookupJson.users?.[0];
+    if (!fbUser?.localId) {
+      return { ok: false, status: 401, error: 'Unable to verify account session.' };
+    }
+
+    const email = (fbUser.email || '').toLowerCase();
+    const isAdmin = Boolean(fbUser.emailVerified && email === ADMIN_EMAIL);
+    if (isAdmin) {
+      return {
+        ok: true,
+        ctx: {
+          authenticated: true,
+          uid: fbUser.localId,
+          email,
+          isAdmin: true,
+          planId: 'pro',
+          accessStatus: 'active',
+          allowedTools: new Set(PLAN_INCLUDED_TOOLS.pro),
+        },
+      };
+    }
+
+    const dbId = cfg.firestoreDatabaseId || '(default)';
+    const entUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(cfg.projectId)}/databases/${encodeURIComponent(dbId)}/documents/entitlements/${encodeURIComponent(fbUser.localId)}`;
+    const entRes = await fetch(entUrl, {
+      headers: { Authorization: `Bearer ${idToken}` },
+    });
+
+    if (!entRes.ok) {
+      // Fallback to Free tier if entitlement doc has not been created yet
+      return {
+        ok: true,
+        ctx: {
+          authenticated: true,
+          uid: fbUser.localId,
+          email,
+          isAdmin: false,
+          planId: 'free',
+          accessStatus: 'active',
+          allowedTools: new Set(PLAN_INCLUDED_TOOLS.free),
+        },
+      };
+    }
+
+    const entDoc = (await entRes.json()) as { fields?: Record<string, unknown> };
+    const fields = entDoc.fields || {};
+    const planId =
+      ((fields.planId as { stringValue?: string })?.stringValue || 'free').toLowerCase();
+    const accessStatus =
+      (fields.accessStatus as { stringValue?: string })?.stringValue === 'suspended'
+        ? 'suspended'
+        : 'active';
+
+    if (accessStatus === 'suspended') {
+      return {
+        ok: false,
+        status: 403,
+        error: 'Your account access has been suspended by the administrator.',
+      };
+    }
+
+    const baseTools = PLAN_INCLUDED_TOOLS[planId] || PLAN_INCLUDED_TOOLS.free;
+    const allowed = new Set(baseTools);
+    for (const extra of parseFirestoreStringArray(fields.toolOverrides)) {
+      allowed.add(extra);
+    }
+    for (const blocked of parseFirestoreStringArray(fields.blockedTools)) {
+      allowed.delete(blocked);
+    }
+
+    return {
+      ok: true,
+      ctx: {
+        authenticated: true,
+        uid: fbUser.localId,
+        email,
+        isAdmin: false,
+        planId,
+        accessStatus,
+        allowedTools: allowed,
+      },
+    };
+  } catch {
+    return { ok: false, status: 401, error: 'Failed to verify authentication token.' };
+  }
+}
 
 function getAI() {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -173,7 +710,7 @@ async function generateWithFallback(
       2
     );
   } catch (err) {
-    if (shouldFallbackModel(err) && primary !== 'gemini-3.1-flash-lite') {
+    if (shouldFallbackModel(err) && primary !== 'gemini-3.5-flash-lite') {
       const fallbackConfig = params.config ? { ...params.config } : undefined;
       if (fallbackConfig && 'thinkingConfig' in fallbackConfig) {
         delete fallbackConfig.thinkingConfig;
@@ -182,12 +719,12 @@ async function generateWithFallback(
         () =>
           withTimeout(
             ai.models.generateContent({
-              model: 'gemini-3.1-flash-lite',
+              model: 'gemini-3.5-flash-lite',
               contents: params.contents as never,
               config: fallbackConfig as never,
             }),
             Math.max(25000, primaryTimeout),
-            'gemini-3.1-flash-lite'
+            'gemini-3.5-flash-lite'
           ),
         2
       );
@@ -294,10 +831,39 @@ function extractGroundingCitations(response: unknown): { title: string; uri: str
 async function startServer() {
   const app = express();
 
+  app.use((req, res, next) => {
+    const origin = String(req.headers.origin || '');
+    const allowedOrigin =
+      origin === 'https://localhost' ||
+      origin === 'http://localhost' ||
+      origin === 'capacitor://localhost' ||
+      /^https?:\/\/localhost(:\d+)?$/i.test(origin) ||
+      /^https:\/\/[a-z0-9.-]+\.run\.app$/i.test(origin);
+
+    if (allowedOrigin && origin) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+    } else if (!origin) {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+    }
+    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PATCH,DELETE,OPTIONS');
+    res.setHeader(
+      'Access-Control-Allow-Headers',
+      'Authorization, Content-Type, x-mime-type, x-language-mode, x-lecture-id, x-media-kind'
+    );
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
   app.use(express.json({ limit: '45mb' }));
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, timestamp: Date.now() });
+    const supa = getSupabaseServer();
+    res.json({ ok: true, timestamp: Date.now(), supabaseConfigured: supa.configured });
   });
 
   app.get('/favicon.ico', (_req, res) => {
@@ -309,11 +875,1187 @@ async function startServer() {
     res.status(204).end();
   });
 
+  // =========================================================================
+  // AUTH, ACCOUNTS, PUBLIC PAYOUT DETAILS & ADMIN SECURITY CONSOLE
+  // =========================================================================
+  app.get('/api/auth/status', (_req, res) => {
+    res.json({
+      adminConfigured: isAdminConfigured(),
+      adminEnvLocked: Boolean((process.env.ADMIN_PASSCODE || '').trim()),
+      adminEmail: ADMIN_EMAIL,
+      supabaseConfigured: getSupabaseServer().configured,
+    });
+  });
+
+  app.post('/api/auth/admin-claim', (req, res) => {
+    if (isAdminConfigured()) {
+      res.status(409).json({
+        error: 'Admin password is already configured. Please use Sign In instead.',
+      });
+      return;
+    }
+    const email = String((req.body ?? {}).email || '').trim().toLowerCase();
+    const password = String((req.body ?? {}).password || '');
+    if (email !== ADMIN_EMAIL) {
+      res.status(403).json({ error: `Admin setup is restricted to ${ADMIN_EMAIL}.` });
+      return;
+    }
+    if (password.length < 8) {
+      res.status(400).json({ error: 'Choose an admin password of at least 8 characters.' });
+      return;
+    }
+    claimedAdminPasswordHash = hashPassword(password);
+    schedulePersistServerState();
+    const token = signSessionToken({ uid: 'admin_primary', email: ADMIN_EMAIL, isAdmin: true });
+    res.json({
+      ok: true,
+      token,
+      user: {
+        id: 'admin_primary',
+        email: ADMIN_EMAIL,
+        name: 'Engr. Subhan (Admin)',
+        planId: 'pro',
+        planLabel: 'Pro',
+        country: 'Pakistan',
+        educationLevel: 'Educator / Faculty',
+        institution: 'Qalam Studio Admin',
+        paymentMethod: 'Bank Transfer',
+        accessStatus: 'active',
+        allowedTools: [...PLAN_INCLUDED_TOOLS.pro],
+        isAdmin: true,
+      },
+    });
+  });
+
+  app.post('/api/auth/register', async (req, res) => {
+    const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'local');
+    if (!checkRateLimit(`reg:${ip}`)) {
+      res.status(429).json({ error: 'Too many attempts. Please wait a few minutes.' });
+      return;
+    }
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const name = String(body.name || '').trim().slice(0, 120);
+    const email = String(body.email || '').trim().toLowerCase().slice(0, 160);
+    const password = String(body.password || '');
+    const country = String(body.country || 'Pakistan').trim().slice(0, 80);
+    const educationLevel = String(body.educationLevel || 'Undergraduate').trim().slice(0, 80);
+    const institution = String(body.institution || '').trim().slice(0, 160);
+    const paymentMethod = String(body.paymentMethod || '').trim().slice(0, 80);
+
+    if (!name || name.length < 2) {
+      res.status(400).json({ error: 'Please enter your full name.' });
+      return;
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      res.status(400).json({ error: 'Please enter a valid email address.' });
+      return;
+    }
+    if (email === ADMIN_EMAIL) {
+      res.status(403).json({ error: 'This email is reserved for Admin login. Switch to Sign In.' });
+      return;
+    }
+    if (password.length < 6) {
+      res.status(400).json({ error: 'Password must be at least 6 characters.' });
+      return;
+    }
+    if (authAccounts.has(email)) {
+      res.status(409).json({ error: 'An account with this email already exists. Please Sign In.' });
+      return;
+    }
+
+    const now = Date.now();
+    // Preserve plan if Admin already approved this email in Supabase
+    let initialPlan: 'free' | 'student' | 'research' | 'pro' = 'free';
+    const { client, configured } = getSupabaseServer();
+    if (configured && client) {
+      try {
+        const { data: existingRow } = await client
+          .from('users')
+          .select('plan')
+          .eq('email', email)
+          .maybeSingle();
+        if (existingRow?.plan) initialPlan = normalizePlanId(existingRow.plan);
+      } catch {
+        // fallback cleanly to Free
+      }
+    }
+
+    const acct: AuthAccount = {
+      id: `usr_${crypto.randomBytes(6).toString('hex')}`,
+      email,
+      name,
+      passwordHash: hashPassword(password),
+      planId: initialPlan,
+      country,
+      educationLevel,
+      institution,
+      paymentMethod,
+      accessStatus: 'active',
+      toolOverrides: [],
+      blockedTools: [],
+      createdAt: now,
+      updatedAt: now,
+    };
+    authAccounts.set(email, acct);
+    schedulePersistServerState();
+
+    if (configured && client) {
+      try {
+        await client.from('users').upsert(
+          {
+            id: acct.id,
+            name: acct.name,
+            email: acct.email,
+            plan: planLabel(acct.planId),
+            country: acct.country,
+            education_level: acct.educationLevel,
+            institution: acct.institution,
+            updated_at: new Date().toISOString(),
+          },
+          { onConflict: 'email' }
+        );
+      } catch {
+        // non-fatal sync warning
+      }
+    }
+
+    const token = signSessionToken({ uid: acct.id, email: acct.email, isAdmin: false });
+    res.json({ ok: true, token, user: toSafeUserDto(acct) });
+  });
+
+  app.post('/api/auth/login', async (req, res) => {
+    const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'local');
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const email = String(body.email || '').trim().toLowerCase().slice(0, 160);
+    const password = String(body.password || '');
+    const rlKey = `login:${ip}:${email}`;
+    if (!checkRateLimit(rlKey)) {
+      res.status(429).json({ error: 'Too many failed attempts. Try again in 10 minutes.' });
+      return;
+    }
+
+    // Admin authentication (strictly server-verified via env passcode or one-time claimed scrypt hash)
+    if (email === ADMIN_EMAIL) {
+      if (!isAdminConfigured()) {
+        res.status(409).json({
+          error: 'Admin password has not been set yet. Complete First-Run Admin Setup below.',
+          needsAdminClaim: true,
+        });
+        return;
+      }
+      const envOk = verifyAdminEnvPasscode(password);
+      const hashOk =
+        !((process.env.ADMIN_PASSCODE || '').trim()) &&
+        claimedAdminPasswordHash
+          ? verifyPassword(password, claimedAdminPasswordHash)
+          : false;
+      if (!envOk && !hashOk) {
+        recordAuthFailure(rlKey);
+        res.status(401).json({ error: 'Incorrect admin password.' });
+        return;
+      }
+      clearAuthFailure(rlKey);
+      const token = signSessionToken({ uid: 'admin_primary', email: ADMIN_EMAIL, isAdmin: true });
+      res.json({
+        ok: true,
+        token,
+        user: {
+          id: 'admin_primary',
+          email: ADMIN_EMAIL,
+          name: 'Engr. Subhan (Admin)',
+          planId: 'pro',
+          planLabel: 'Pro',
+          country: 'Pakistan',
+          educationLevel: 'Educator / Faculty',
+          institution: 'Qalam Studio Admin',
+          paymentMethod: 'Bank Transfer',
+          accessStatus: 'active',
+          allowedTools: [...PLAN_INCLUDED_TOOLS.pro],
+          isAdmin: true,
+        },
+      });
+      return;
+    }
+
+    const acct = authAccounts.get(email);
+    if (!acct || !verifyPassword(password, acct.passwordHash)) {
+      recordAuthFailure(rlKey);
+      res.status(401).json({ error: 'Invalid email or password.' });
+      return;
+    }
+    if (acct.accessStatus === 'suspended') {
+      res.status(403).json({ error: 'Your account has been suspended by Admin.' });
+      return;
+    }
+    clearAuthFailure(rlKey);
+
+    // Refresh latest plan from Supabase if available
+    const { client, configured } = getSupabaseServer();
+    if (configured && client) {
+      try {
+        const { data: row } = await client
+          .from('users')
+          .select('plan')
+          .eq('email', email)
+          .maybeSingle();
+        if (row?.plan) acct.planId = normalizePlanId(row.plan);
+      } catch {
+        // ignore transient DB read error
+      }
+    }
+
+    const token = signSessionToken({ uid: acct.id, email: acct.email, isAdmin: false });
+    res.json({ ok: true, token, user: toSafeUserDto(acct) });
+  });
+
+  app.get('/api/auth/me', async (req, res) => {
+    const authCheck = await verifyCallerEntitlement(req);
+    if (!authCheck.ok || !authCheck.ctx.authenticated || !authCheck.ctx.email) {
+      res.status(401).json({ error: 'Not signed in.' });
+      return;
+    }
+    if (authCheck.ctx.isAdmin) {
+      res.json({
+        ok: true,
+        user: {
+          id: 'admin_primary',
+          email: ADMIN_EMAIL,
+          name: 'Engr. Subhan (Admin)',
+          planId: 'pro',
+          planLabel: 'Pro',
+          country: 'Pakistan',
+          educationLevel: 'Educator / Faculty',
+          institution: 'Qalam Studio Admin',
+          paymentMethod: 'Bank Transfer',
+          accessStatus: 'active',
+          allowedTools: [...PLAN_INCLUDED_TOOLS.pro],
+          isAdmin: true,
+        },
+      });
+      return;
+    }
+    const acct = authAccounts.get(authCheck.ctx.email);
+    if (acct) {
+      res.json({ ok: true, user: toSafeUserDto(acct) });
+      return;
+    }
+    res.json({
+      ok: true,
+      user: {
+        id: authCheck.ctx.uid || 'user',
+        email: authCheck.ctx.email,
+        name: authCheck.ctx.email.split('@')[0],
+        planId: authCheck.ctx.planId,
+        planLabel: planLabel(authCheck.ctx.planId),
+        accessStatus: authCheck.ctx.accessStatus,
+        allowedTools: [...authCheck.ctx.allowedTools],
+        isAdmin: false,
+      },
+    });
+  });
+
+  app.get('/api/payout-settings', (_req, res) => {
+    res.json({ ok: true, settings: currentPayoutSettings });
+  });
+
+  app.get('/api/admin/overview', async (req, res) => {
+    const authCheck = await verifyCallerEntitlement(req);
+    if (!authCheck.ok || !authCheck.ctx.isAdmin) {
+      res.status(403).json({ error: 'Admin access required.' });
+      return;
+    }
+    const usersByEmail = new Map<string, Record<string, unknown>>();
+    for (const acct of authAccounts.values()) {
+      usersByEmail.set(acct.email, toSafeUserDto(acct));
+    }
+
+    const paymentsById = new Map<string, Record<string, unknown>>();
+    for (const p of localPayments.values()) {
+      paymentsById.set(p.id, { ...p });
+    }
+
+    const { client, configured } = getSupabaseServer();
+    if (configured && client) {
+      try {
+        const [{ data: dbUsers }, { data: dbPayments }] = await Promise.all([
+          client.from('users').select('*').order('updated_at', { ascending: false }).limit(200),
+          client.from('payments').select('*').order('created_at', { ascending: false }).limit(200),
+        ]);
+        for (const u of dbUsers || []) {
+          const email = String(u.email || '').toLowerCase();
+          if (!email) continue;
+          const mem = authAccounts.get(email);
+          const planId = mem ? mem.planId : normalizePlanId(u.plan);
+          usersByEmail.set(email, {
+            id: u.id,
+            email,
+            name: u.name || mem?.name || email.split('@')[0],
+            planId,
+            planLabel: planLabel(planId),
+            country: u.country || mem?.country || 'Pakistan',
+            educationLevel: u.education_level || mem?.educationLevel || 'Undergraduate',
+            institution: u.institution || mem?.institution || '',
+            accessStatus: mem?.accessStatus || 'active',
+            toolOverrides: mem?.toolOverrides || [],
+            blockedTools: mem?.blockedTools || [],
+            allowedTools: mem
+              ? resolveAccountAllowedTools(mem, false)
+              : [...(PLAN_INCLUDED_TOOLS[planId] || PLAN_INCLUDED_TOOLS.free)],
+          });
+        }
+        for (const p of dbPayments || []) {
+          const id = String(p.id);
+          const mem = localPayments.get(id);
+          paymentsById.set(id, { ...p, receipt_image: p.receipt_image || p.receipt_url || mem?.receipt_image || '' });
+        }
+      } catch {
+        // return in-memory records cleanly
+      }
+    }
+
+    const users = [...usersByEmail.values()];
+    const payments = [...paymentsById.values()].sort((a, b) =>
+      String(b.created_at || b.updated_at || '').localeCompare(String(a.created_at || a.updated_at || ''))
+    );
+
+    res.json({
+      ok: true,
+      stats: {
+        totalUsers: users.length,
+        paidUsers: users.filter((u) => u.planId && u.planId !== 'free').length,
+        pendingPayments: payments.filter((p) => String(p.status).toLowerCase() === 'pending').length,
+        approvedPayments: payments.filter((p) => String(p.status).toLowerCase() === 'approved').length,
+      },
+      users,
+      payments,
+      payoutSettings: currentPayoutSettings,
+    });
+  });
+
+  app.patch('/api/admin/users/:email', async (req, res) => {
+    const authCheck = await verifyCallerEntitlement(req);
+    if (!authCheck.ok || !authCheck.ctx.isAdmin) {
+      res.status(403).json({ error: 'Admin access required.' });
+      return;
+    }
+    const email = decodeURIComponent(String(req.params.email || '')).trim().toLowerCase();
+    if (!email || email === ADMIN_EMAIL) {
+      res.status(400).json({ error: 'Invalid user email.' });
+      return;
+    }
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const planId = body.planId ? normalizePlanId(body.planId) : undefined;
+    const accessStatus =
+      body.accessStatus === 'suspended' ? 'suspended' : body.accessStatus === 'active' ? 'active' : undefined;
+    const toolOverrides = Array.isArray(body.toolOverrides)
+      ? body.toolOverrides.map((x) => String(x)).filter((x) => PLAN_INCLUDED_TOOLS.pro.includes(x))
+      : undefined;
+    const blockedTools = Array.isArray(body.blockedTools)
+      ? body.blockedTools.map((x) => String(x)).filter((x) => PLAN_INCLUDED_TOOLS.pro.includes(x))
+      : undefined;
+
+    let acct = authAccounts.get(email);
+    if (!acct) {
+      acct = {
+        id: `usr_${crypto.randomBytes(6).toString('hex')}`,
+        email,
+        name: String(body.name || email.split('@')[0]),
+        passwordHash: '',
+        planId: planId || 'free',
+        country: 'Pakistan',
+        educationLevel: 'Undergraduate',
+        institution: '',
+        paymentMethod: '',
+        accessStatus: accessStatus || 'active',
+        toolOverrides: toolOverrides || [],
+        blockedTools: blockedTools || [],
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      };
+      authAccounts.set(email, acct);
+    } else {
+      if (planId) acct.planId = planId;
+      if (accessStatus) acct.accessStatus = accessStatus;
+      if (toolOverrides) acct.toolOverrides = toolOverrides;
+      if (blockedTools) acct.blockedTools = blockedTools;
+      acct.updatedAt = Date.now();
+    }
+
+    const { client, configured } = getSupabaseServer();
+    if (configured && client) {
+      try {
+        await client.from('users').upsert(
+          {
+            id: acct.id,
+            name: acct.name,
+            email: acct.email,
+            plan: planLabel(acct.planId),
+            country: acct.country,
+            education_level: acct.educationLevel,
+            institution: acct.institution,
+            updated_at: new Date().toISOString(),
+          },
+          { onConflict: 'email' }
+        );
+      } catch {
+        // non-fatal
+      }
+    }
+
+    schedulePersistServerState();
+    res.json({ ok: true, user: toSafeUserDto(acct) });
+  });
+
+  app.patch('/api/admin/payments/:id', async (req, res) => {
+    const authCheck = await verifyCallerEntitlement(req);
+    if (!authCheck.ok || !authCheck.ctx.isAdmin) {
+      res.status(403).json({ error: 'Only Admin can approve or reject payments.' });
+      return;
+    }
+    const id = String(req.params.id || '').slice(0, 128);
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const rawStatus = String(body.status || 'Pending').trim().toLowerCase();
+    const status: 'Pending' | 'Approved' | 'Rejected' =
+      rawStatus === 'approved' ? 'Approved' : rawStatus === 'rejected' ? 'Rejected' : 'Pending';
+    const adminNote = String(body.admin_note || '').slice(0, 300);
+
+    let payEmail = String(body.user_email || '').trim().toLowerCase();
+    let payPlan = normalizePlanId(body.plan_name || body.plan_id);
+    const memPay = localPayments.get(id);
+    if (memPay) {
+      memPay.status = status;
+      memPay.admin_note = adminNote;
+      memPay.updated_at = new Date().toISOString();
+      payEmail = payEmail || memPay.user_email;
+      payPlan = payPlan === 'free' ? memPay.plan_id : payPlan;
+    }
+
+    const { client, configured } = getSupabaseServer();
+    if (configured && client) {
+      try {
+        const { data: updatedPay } = await client
+          .from('payments')
+          .update({ status, admin_note: adminNote, updated_at: new Date().toISOString() })
+          .eq('id', id)
+          .select()
+          .maybeSingle();
+        if (updatedPay) {
+          payEmail = payEmail || String(updatedPay.user_email || '').toLowerCase();
+          if (updatedPay.plan_name) payPlan = normalizePlanId(updatedPay.plan_name);
+        }
+      } catch {
+        // non-fatal
+      }
+    }
+
+    // Automatically activate plan when Admin approves receipt!
+    if (status === 'Approved' && payEmail && payPlan !== 'free') {
+      const acct = authAccounts.get(payEmail);
+      if (acct) {
+        acct.planId = payPlan;
+        acct.accessStatus = 'active';
+        acct.updatedAt = Date.now();
+      }
+      if (configured && client) {
+        try {
+          await client
+            .from('users')
+            .update({ plan: planLabel(payPlan), updated_at: new Date().toISOString() })
+            .eq('email', payEmail);
+        } catch {
+          // non-fatal
+        }
+      }
+    }
+
+    schedulePersistServerState();
+    res.json({ ok: true, id, status, userEmail: payEmail, activatedPlan: status === 'Approved' ? payPlan : null });
+  });
+
+  app.put('/api/admin/payout-settings', async (req, res) => {
+    const authCheck = await verifyCallerEntitlement(req);
+    if (!authCheck.ok || !authCheck.ctx.isAdmin) {
+      res.status(403).json({ error: 'Only Admin can update bank payout settings.' });
+      return;
+    }
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    currentPayoutSettings = {
+      accountTitle: String(body.accountTitle || currentPayoutSettings.accountTitle).trim().slice(0, 120),
+      bankName: String(body.bankName || currentPayoutSettings.bankName).trim().slice(0, 120),
+      ibanOrAccount: String(body.ibanOrAccount || currentPayoutSettings.ibanOrAccount).trim().slice(0, 80),
+      supportEmail: ADMIN_EMAIL,
+    };
+    schedulePersistServerState();
+    res.json({ ok: true, settings: currentPayoutSettings });
+  });
+
+  // =========================================================================
+  // SERVER-SIDE SUPABASE PROXY (Hardened against client spoofing)
+  // =========================================================================
+  app.get('/api/supabase/status', async (_req, res) => {
+    const { client, bucket, configured } = getSupabaseServer();
+    if (!configured || !client) {
+      res.json({ configured: false, tablesReady: false, bucket });
+      return;
+    }
+    try {
+      const checks = await Promise.all([
+        client.from('users').select('id').limit(1),
+        client.from('payments').select('id').limit(1),
+        client.from('subjects').select('id').limit(1),
+        client.from('lectures').select('id').limit(1),
+      ]);
+      const tablesReady = checks.every((c) => !c.error);
+      const rawErrors = checks.map((c) => c.error?.message || null).filter(Boolean) as string[];
+      const reachable = !rawErrors.some((e) => /fetch failed|ECONN|ENOTFOUND|ETIMEDOUT/i.test(e));
+      res.json({
+        configured: true,
+        reachable,
+        tablesReady,
+        bucket,
+        message: tablesReady
+          ? 'Supabase connected and all 4 tables ready.'
+          : !reachable
+            ? 'Supabase temporarily unreachable; server backup vault is active.'
+            : 'Supabase connected; run schema setup for missing tables.',
+        errors: rawErrors,
+      });
+    } catch (err) {
+      res.json({
+        configured: true,
+        reachable: false,
+        tablesReady: false,
+        bucket,
+        message: 'Supabase temporarily unreachable; server backup vault is active.',
+        errors: [getErrorMessage(err)],
+      });
+    }
+  });
+
+  // 1. Users table sync (protected: Admin lists all; signed-in user sees own record only)
+  app.get('/api/supabase/users', async (req, res) => {
+    const authCheck = await verifyCallerEntitlement(req);
+    if (!authCheck.ok || !authCheck.ctx.authenticated) {
+      res.status(401).json({ ok: false, error: 'Sign in required.', rows: [] });
+      return;
+    }
+    const { client, configured } = getSupabaseServer();
+    if (!configured || !client) {
+      res.json({ ok: false, configured: false, rows: [] });
+      return;
+    }
+    const requestedEmail = typeof req.query.email === 'string' ? req.query.email.trim().toLowerCase() : '';
+    if (!authCheck.ctx.isAdmin && requestedEmail && requestedEmail !== authCheck.ctx.email) {
+      res.status(403).json({ ok: false, error: 'Forbidden.', rows: [] });
+      return;
+    }
+    const targetEmail = authCheck.ctx.isAdmin ? requestedEmail : authCheck.ctx.email || '';
+    const q = targetEmail
+      ? client.from('users').select('*').eq('email', targetEmail).limit(1)
+      : client.from('users').select('*').order('updated_at', { ascending: false }).limit(200);
+    const { data, error } = await q;
+    if (error) {
+      res.json({ ok: false, tableReady: !isMissingTableError(error), error: error.message, rows: [] });
+      return;
+    }
+    res.json({ ok: true, tableReady: true, rows: data || [] });
+  });
+
+  app.post('/api/supabase/users', async (req, res) => {
+    const authCheck = await verifyCallerEntitlement(req);
+    if (!authCheck.ok || !authCheck.ctx.authenticated) {
+      res.status(401).json({ ok: false, error: 'Sign in required.' });
+      return;
+    }
+    const { client, configured } = getSupabaseServer();
+    if (!configured || !client) {
+      res.json({ ok: false, configured: false });
+      return;
+    }
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const email = authCheck.ctx.isAdmin
+      ? String(body.email || '').trim().toLowerCase().slice(0, 160)
+      : String(authCheck.ctx.email || '').trim().toLowerCase().slice(0, 160);
+    const id = String(body.id || authCheck.ctx.uid || `usr_${Date.now()}`).trim().slice(0, 128);
+    const name = String(body.name || email.split('@')[0] || 'Qalam Member').trim().slice(0, 120);
+    // Only Admin can assign a paid plan; regular users keep their verified server plan
+    const plan = authCheck.ctx.isAdmin
+      ? planLabel(normalizePlanId(body.plan || 'Free'))
+      : planLabel(authCheck.ctx.planId);
+    if (!id || !email) {
+      res.status(400).json({ ok: false, error: 'id and email are required.' });
+      return;
+    }
+    const { data, error } = await client
+      .from('users')
+      .upsert(
+        {
+          id,
+          name,
+          email,
+          plan,
+          country: String(body.country || 'Pakistan').slice(0, 80),
+          education_level: String(body.education_level || 'Undergraduate').slice(0, 80),
+          institution: String(body.institution || '').slice(0, 160),
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'email' }
+      )
+      .select()
+      .maybeSingle();
+    if (error) {
+      res.json({ ok: false, tableReady: !isMissingTableError(error), error: error.message });
+      return;
+    }
+    res.json({ ok: true, row: data });
+  });
+
+  // 2. Payments table sync (non-admin submissions are strictly forced to status: 'Pending')
+  app.get('/api/supabase/payments', async (req, res) => {
+    const authCheck = await verifyCallerEntitlement(req);
+    if (!authCheck.ok || !authCheck.ctx.authenticated) {
+      res.status(401).json({ ok: false, error: 'Sign in required.', rows: [] });
+      return;
+    }
+    const { client, configured } = getSupabaseServer();
+    const targetEmail = authCheck.ctx.isAdmin
+      ? typeof req.query.email === 'string'
+        ? req.query.email.trim().toLowerCase()
+        : ''
+      : authCheck.ctx.email || '';
+
+    const memRows = [...localPayments.values()].filter((p) =>
+      targetEmail ? p.user_email === targetEmail : true
+    );
+    if (!configured || !client) {
+      res.json({ ok: true, configured: false, rows: memRows });
+      return;
+    }
+    const q = targetEmail
+      ? client.from('payments').select('*').eq('user_email', targetEmail).order('created_at', { ascending: false })
+      : client.from('payments').select('*').order('created_at', { ascending: false }).limit(200);
+    const { data, error } = await q;
+    if (error) {
+      res.json({ ok: false, tableReady: !isMissingTableError(error), error: error.message, rows: memRows });
+      return;
+    }
+    const mergedRows = data && data.length
+      ? data.map((p: Record<string, unknown>) => {
+          const mem = localPayments.get(String(p.id));
+          return { ...p, receipt_image: p.receipt_image || p.receipt_url || mem?.receipt_image || '' };
+        })
+      : memRows;
+    res.json({ ok: true, tableReady: true, rows: mergedRows });
+  });
+
+  app.post('/api/supabase/payments', async (req, res) => {
+    const authCheck = await verifyCallerEntitlement(req);
+    const { client, configured } = getSupabaseServer();
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const isAdmin = Boolean(authCheck.ok && authCheck.ctx.isAdmin);
+    const userEmail =
+      authCheck.ok && authCheck.ctx.authenticated && !isAdmin
+        ? String(authCheck.ctx.email || '').toLowerCase()
+        : String(body.user_email || '').trim().toLowerCase().slice(0, 160);
+    const tid = String(body.tid || '').trim().slice(0, 120);
+    const sender = String(body.sender_number || '').trim().slice(0, 120);
+    if (!tid || tid.length < 4 || !sender) {
+      res.status(400).json({ ok: false, error: 'Valid Transaction ID (TID) and sender number are required.' });
+      return;
+    }
+    const id = String(body.id || `pay_${crypto.randomBytes(6).toString('hex')}`).slice(0, 128);
+    // CRITICAL SECURITY RULE: clients can NEVER self-approve their own payment
+    const status: 'Pending' | 'Approved' | 'Rejected' = isAdmin
+      ? (() => {
+          const r = String(body.status || 'Pending').trim().toLowerCase();
+          return r === 'approved' ? 'Approved' : r === 'rejected' ? 'Rejected' : 'Pending';
+        })()
+      : 'Pending';
+    const rawReceipt = typeof body.receipt_image === 'string' ? body.receipt_image.trim() : '';
+    const receiptImage =
+      rawReceipt &&
+      /^data:image\/(?:jpeg|jpg|png|webp);base64,[a-zA-Z0-9+/=]+$/i.test(rawReceipt) &&
+      rawReceipt.length <= 1600000
+        ? rawReceipt
+        : '';
+    if (rawReceipt && !receiptImage) {
+      res.status(400).json({ ok: false, error: 'Receipt must be a valid JPG, PNG, or WebP image under 1.2 MB.' });
+      return;
+    }
+    const planId = normalizePlanId(body.plan_name || body.plan_id || 'student');
+    const recPay: PaymentRecord = {
+      id,
+      user_email: userEmail,
+      user_name: String(body.user_name || userEmail.split('@')[0] || 'Student').trim().slice(0, 120),
+      plan_name: planLabel(planId),
+      plan_id: planId === 'free' ? 'student' : planId,
+      tid,
+      sender_number: sender,
+      status,
+      country: String(body.country || 'Pakistan').slice(0, 80),
+      payment_method: String(body.payment_method || '').slice(0, 80),
+      amount_display: String(body.amount_display || '').slice(0, 40),
+      admin_note: isAdmin ? String(body.admin_note || '').slice(0, 300) : '',
+      receipt_image: receiptImage || undefined,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    };
+    localPayments.set(id, recPay);
+    schedulePersistServerState();
+
+    if (!configured || !client) {
+      res.json({ ok: true, configured: false, row: recPay });
+      return;
+    }
+    const { data, error } = await client
+      .from('payments')
+      .upsert(
+        {
+          id: recPay.id,
+          user_email: recPay.user_email,
+          user_name: recPay.user_name,
+          plan_name: recPay.plan_name,
+          tid: recPay.tid,
+          sender_number: recPay.sender_number,
+          status: recPay.status,
+          country: recPay.country,
+          payment_method: recPay.payment_method,
+          amount_display: recPay.amount_display,
+          admin_note: recPay.admin_note,
+          updated_at: recPay.updated_at,
+        },
+        { onConflict: 'id' }
+      )
+      .select()
+      .maybeSingle();
+    if (error) {
+      res.json({ ok: true, tableReady: !isMissingTableError(error), error: error.message, row: recPay });
+      return;
+    }
+    res.json({ ok: true, row: data || recPay });
+  });
+
+  app.patch('/api/supabase/payments/:id', async (req, res) => {
+    const authCheck = await verifyCallerEntitlement(req);
+    if (!authCheck.ok || !authCheck.ctx.isAdmin) {
+      res.status(403).json({ error: 'Only admin can update payment status.' });
+      return;
+    }
+    const { client, configured } = getSupabaseServer();
+    if (!configured || !client) {
+      res.json({ ok: false, configured: false });
+      return;
+    }
+    const id = String(req.params.id || '').slice(0, 128);
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const rawStatus = String(body.status || 'Pending').trim().toLowerCase();
+    const status =
+      rawStatus === 'approved' ? 'Approved' : rawStatus === 'rejected' ? 'Rejected' : 'Pending';
+    const { data, error } = await client
+      .from('payments')
+      .update({
+        status,
+        admin_note: String(body.admin_note || '').slice(0, 300),
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', id)
+      .select()
+      .maybeSingle();
+    if (error) {
+      res.json({ ok: false, error: error.message });
+      return;
+    }
+    res.json({ ok: true, row: data });
+  });
+
+  // 3. Subjects table sync (name, color)
+  app.get('/api/supabase/subjects', async (_req, res) => {
+    const { client, configured } = getSupabaseServer();
+    if (!configured || !client) {
+      res.json({ ok: false, configured: false, rows: [] });
+      return;
+    }
+    const { data, error } = await client
+      .from('subjects')
+      .select('*')
+      .order('created_at', { ascending: true });
+    if (error) {
+      res.json({ ok: false, tableReady: !isMissingTableError(error), error: error.message, rows: [] });
+      return;
+    }
+    res.json({ ok: true, tableReady: true, rows: data || [] });
+  });
+
+  app.post('/api/supabase/subjects', async (req, res) => {
+    const { client, configured } = getSupabaseServer();
+    if (!configured || !client) {
+      res.json({ ok: false, configured: false });
+      return;
+    }
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const id = String(body.id || `subj-${Date.now()}`).slice(0, 128);
+    const name = String(body.name || '').trim().slice(0, 100);
+    if (!name) {
+      res.status(400).json({ ok: false, error: 'Subject name is required.' });
+      return;
+    }
+    const { data, error } = await client
+      .from('subjects')
+      .upsert(
+        {
+          id,
+          name,
+          color: String(body.color || '#2563EB').slice(0, 24),
+          code: String(body.code || '').slice(0, 24),
+        },
+        { onConflict: 'id' }
+      )
+      .select()
+      .maybeSingle();
+    if (error) {
+      res.json({ ok: false, tableReady: !isMissingTableError(error), error: error.message });
+      return;
+    }
+    res.json({ ok: true, row: data });
+  });
+
+  app.delete('/api/supabase/subjects/:id', async (req, res) => {
+    const { client, configured } = getSupabaseServer();
+    if (!configured || !client) {
+      res.json({ ok: false, configured: false });
+      return;
+    }
+    const id = String(req.params.id || '').slice(0, 128);
+    const { error } = await client.from('subjects').delete().eq('id', id);
+    if (error) {
+      res.json({ ok: false, error: error.message });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  // 4. Lectures table sync (date, subject, title, summary, full_notes, notes, audio_link, video_link, photos_links, pasted_text, page_link)
+  app.get('/api/supabase/lectures', async (req, res) => {
+    const { client, configured } = getSupabaseServer();
+    if (!configured || !client) {
+      res.json({ ok: false, configured: false, rows: [] });
+      return;
+    }
+    const id = typeof req.query.id === 'string' ? req.query.id.trim() : '';
+    const date = typeof req.query.date === 'string' ? req.query.date.trim() : '';
+    const qText = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+
+    let queryBuilder = client.from('lectures').select('*');
+    if (id) {
+      queryBuilder = queryBuilder.eq('id', id).limit(1);
+    } else if (date) {
+      queryBuilder = queryBuilder.eq('date', date).order('created_at', { ascending: false });
+    } else if (qText) {
+      const safe = qText.replace(/[%(),]/g, ' ').trim();
+      if (/^\d{4}-\d{2}-\d{2}$/.test(safe)) {
+        queryBuilder = queryBuilder.eq('date', safe).order('created_at', { ascending: false });
+      } else {
+        queryBuilder = queryBuilder
+          .or(`title.ilike.%${safe}%,subject.ilike.%${safe}%,summary.ilike.%${safe}%`)
+          .order('created_at', { ascending: false })
+          .limit(100);
+      }
+    } else {
+      queryBuilder = queryBuilder.order('created_at', { ascending: false }).limit(200);
+    }
+
+    const { data, error } = await queryBuilder;
+    if (error) {
+      res.json({ ok: false, tableReady: !isMissingTableError(error), error: error.message, rows: [] });
+      return;
+    }
+    res.json({ ok: true, tableReady: true, rows: data || [] });
+  });
+
+  app.post('/api/supabase/lectures', async (req, res) => {
+    const { client, configured } = getSupabaseServer();
+    if (!configured || !client) {
+      res.json({ ok: false, configured: false });
+      return;
+    }
+    const b = (req.body ?? {}) as Record<string, unknown>;
+    const id = String(b.id || '').trim().slice(0, 128);
+    const date = String(b.date || '').trim().slice(0, 20);
+    const title = String(b.title || 'Untitled Lecture').trim().slice(0, 240);
+    if (!id || !date) {
+      res.status(400).json({ ok: false, error: 'id and date (YYYY-MM-DD) are required.' });
+      return;
+    }
+
+    const { data, error } = await client
+      .from('lectures')
+      .upsert(
+        {
+          id,
+          date,
+          subject: String(b.subject || 'General Lecture').slice(0, 120),
+          subject_id: String(b.subject_id || '').slice(0, 120),
+          title,
+          summary: String(b.summary || ''),
+          full_notes: String(b.full_notes || ''),
+          notes: (b.notes && typeof b.notes === 'object' ? b.notes : {}) as Record<string, unknown>,
+          important_points: Array.isArray(b.important_points) ? b.important_points : [],
+          homework_suggestions: Array.isArray(b.homework_suggestions) ? b.homework_suggestions : [],
+          pasted_text: String(b.pasted_text || ''),
+          transcript: String(b.transcript || ''),
+          imported_transcript: String(b.imported_transcript || ''),
+          audio_link: String(b.audio_link || ''),
+          imported_audio_link: String(b.imported_audio_link || ''),
+          video_link: String(b.video_link || ''),
+          photos_links: Array.isArray(b.photos_links) ? b.photos_links : [],
+          page_link: String(b.page_link || `/?lecture=${encodeURIComponent(id)}&date=${encodeURIComponent(date)}`),
+          language_mode: String(b.language_mode || 'bilingual_ur'),
+          duration_sec: Number(b.duration_sec || 0),
+          video_start_offset_sec: Number(b.video_start_offset_sec || 0),
+          user_email: String(b.user_email || '').slice(0, 160),
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'id' }
+      )
+      .select()
+      .maybeSingle();
+
+    if (error) {
+      res.json({ ok: false, tableReady: !isMissingTableError(error), error: error.message });
+      return;
+    }
+    res.json({ ok: true, row: data });
+  });
+
+  app.delete('/api/supabase/lectures/:id', async (req, res) => {
+    const { client, configured } = getSupabaseServer();
+    if (!configured || !client) {
+      res.json({ ok: false, configured: false });
+      return;
+    }
+    const id = String(req.params.id || '').slice(0, 128);
+    const { error } = await client.from('lectures').delete().eq('id', id);
+    if (error) {
+      res.json({ ok: false, error: error.message });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  // 4b. Authenticated Cloud Backup & Restore (Supabase + persistent server vault fallback)
+  app.post('/api/supabase/backup', async (req, res) => {
+    const authCheck = await verifyCallerEntitlement(req);
+    if (!authCheck.ok || !authCheck.ctx.authenticated || !authCheck.ctx.email) {
+      res.status(401).json({ ok: false, error: 'Sign in required to sync cloud backup.' });
+      return;
+    }
+    const email = authCheck.ctx.email.toLowerCase();
+    const b = (req.body ?? {}) as Record<string, unknown>;
+    const rawSubjects = Array.isArray(b.subjects) ? b.subjects.slice(0, 120) : [];
+    const rawLectures = Array.isArray(b.lectures) ? b.lectures.slice(0, 500) : [];
+
+    const cleanSubjects = rawSubjects
+      .map((s) => {
+        const obj = (s && typeof s === 'object' ? s : {}) as Record<string, unknown>;
+        const id = String(obj.id || '').trim().slice(0, 128);
+        const name = String(obj.name || '').trim().slice(0, 100);
+        if (!id || !name) return null;
+        return {
+          id,
+          name,
+          color: String(obj.color || '#2563EB').slice(0, 24),
+          code: String(obj.code || '').slice(0, 24),
+        };
+      })
+      .filter(Boolean) as Array<Record<string, unknown>>;
+
+    const cleanLectures = rawLectures
+      .map((l) => {
+        const obj = (l && typeof l === 'object' ? l : {}) as Record<string, unknown>;
+        const id = String(obj.id || '').trim().slice(0, 128);
+        const date = String(obj.date || '').trim().slice(0, 20);
+        if (!id || !date) return null;
+        return {
+          id,
+          date,
+          subject: String(obj.subject || 'General Lecture').slice(0, 120),
+          subject_id: String(obj.subjectId || obj.subject_id || '').slice(0, 120),
+          title: String(obj.title || 'Untitled Lecture').slice(0, 240),
+          summary: String(obj.summary || '').slice(0, 4000),
+          cleanNotes: String(obj.cleanNotes || obj.full_notes || '').slice(0, 30000),
+          full_notes: String(obj.cleanNotes || obj.full_notes || '').slice(0, 30000),
+          pastedEntries: Array.isArray(obj.pastedEntries) ? obj.pastedEntries.slice(0, 120) : [],
+          bookmarks: Array.isArray(obj.bookmarks) ? obj.bookmarks.slice(0, 120) : [],
+          durationSec: Number(obj.durationSec || obj.duration_sec || 0),
+          createdAt: Number(obj.createdAt || Date.now()),
+          user_email: email,
+          page_link: `/?lecture=${encodeURIComponent(id)}&date=${encodeURIComponent(date)}`,
+        };
+      })
+      .filter(Boolean) as Array<Record<string, unknown>>;
+
+    const updatedAt = new Date().toISOString();
+    userCloudBackups.set(email, { updatedAt, subjects: cleanSubjects, lectures: cleanLectures });
+    schedulePersistServerState();
+
+    let supabaseSynced = false;
+    let supabaseWarning = '';
+    const { client, configured } = getSupabaseServer();
+    if (configured && client) {
+      try {
+        if (cleanSubjects.length) {
+          const { error: sErr } = await client.from('subjects').upsert(cleanSubjects, { onConflict: 'id' });
+          if (sErr) supabaseWarning = sErr.message;
+        }
+        if (cleanLectures.length) {
+          const dbLectures = cleanLectures.map((l) => ({
+            id: l.id,
+            date: l.date,
+            subject: l.subject,
+            subject_id: l.subject_id,
+            title: l.title,
+            summary: l.summary,
+            full_notes: l.full_notes,
+            notes: { bookmarks: l.bookmarks, pastedEntries: l.pastedEntries },
+            duration_sec: l.durationSec,
+            user_email: email,
+            page_link: l.page_link,
+            updated_at: updatedAt,
+          }));
+          const { error: lErr } = await client.from('lectures').upsert(dbLectures, { onConflict: 'id' });
+          if (lErr && !supabaseWarning) supabaseWarning = lErr.message;
+        }
+        supabaseSynced = !supabaseWarning;
+      } catch (err) {
+        supabaseWarning = getErrorMessage(err);
+      }
+    }
+
+    res.json({
+      ok: true,
+      syncedSubjects: cleanSubjects.length,
+      syncedLectures: cleanLectures.length,
+      updatedAt,
+      supabaseSynced,
+      destination: supabaseSynced ? 'Supabase Cloud' : 'Server Backup Vault',
+      warning: supabaseSynced ? undefined : (supabaseWarning || undefined),
+    });
+  });
+
+  app.get('/api/supabase/backup', async (req, res) => {
+    const authCheck = await verifyCallerEntitlement(req);
+    if (!authCheck.ok || !authCheck.ctx.authenticated || !authCheck.ctx.email) {
+      res.status(401).json({ ok: false, error: 'Sign in required to restore cloud backup.' });
+      return;
+    }
+    const email = authCheck.ctx.email.toLowerCase();
+    const { client, configured } = getSupabaseServer();
+    if (configured && client) {
+      try {
+        const [{ data: sRows, error: sErr }, { data: lRows, error: lErr }] = await Promise.all([
+          client.from('subjects').select('*').order('created_at', { ascending: true }).limit(120),
+          client.from('lectures').select('*').eq('user_email', email).order('created_at', { ascending: false }).limit(500),
+        ]);
+        if (!sErr && !lErr && ((sRows && sRows.length) || (lRows && lRows.length))) {
+          res.json({
+            ok: true,
+            source: 'Supabase Cloud',
+            subjects: sRows || [],
+            lectures: (lRows || []).map((r: Record<string, unknown>) => ({
+              id: r.id,
+              date: r.date,
+              subject: r.subject || 'General Lecture',
+              subjectId: r.subject_id || 'subj-general',
+              title: r.title || 'Untitled Lecture',
+              summary: r.summary || '',
+              cleanNotes: r.full_notes || '',
+              bookmarks: ((r.notes as Record<string, unknown>)?.bookmarks) || [],
+              pastedEntries: ((r.notes as Record<string, unknown>)?.pastedEntries) || [],
+              durationSec: Number(r.duration_sec || 0),
+              createdAt: r.updated_at ? Date.parse(String(r.updated_at)) || Date.now() : Date.now(),
+            })),
+          });
+          return;
+        }
+      } catch {
+        // fallback cleanly to persistent server vault
+      }
+    }
+
+    const vault = userCloudBackups.get(email);
+    if (!vault) {
+      res.json({ ok: true, source: 'Server Backup Vault', subjects: [], lectures: [], empty: true });
+      return;
+    }
+    res.json({
+      ok: true,
+      source: 'Server Backup Vault',
+      updatedAt: vault.updatedAt,
+      subjects: vault.subjects,
+      lectures: vault.lectures,
+    });
+  });
+
+  // 5. Supabase Storage Upload Proxy (Audio / Synced Video / Imported Audio / Board Photos)
+  app.post(
+    '/api/supabase/upload',
+    express.raw({ type: 'application/octet-stream', limit: '250mb' }),
+    async (req, res) => {
+      const { client, bucket, configured } = getSupabaseServer();
+      if (!configured || !client) {
+        res.json({ ok: false, configured: false, publicUrl: '' });
+        return;
+      }
+      const buffer = req.body as Buffer;
+      if (!buffer || !Buffer.isBuffer(buffer) || buffer.length === 0) {
+        res.status(400).json({ ok: false, error: 'Empty upload buffer.' });
+        return;
+      }
+      const lectureId = String(req.headers['x-lecture-id'] || `lec-${Date.now()}`).replace(/[^a-zA-Z0-9_-]/g, '');
+      const kind = String(req.headers['x-media-kind'] || 'audio').replace(/[^a-zA-Z0-9_-]/g, '');
+      const contentType = String(req.headers['x-mime-type'] || 'application/octet-stream').split(';')[0].trim();
+      const ext = contentType.includes('mp4')
+        ? 'mp4'
+        : contentType.includes('video')
+          ? 'webm'
+          : contentType.includes('mpeg') || contentType.includes('mp3')
+            ? 'mp3'
+            : contentType.includes('png')
+              ? 'png'
+              : contentType.includes('jpeg') || contentType.includes('jpg')
+                ? 'jpg'
+                : contentType.includes('wav')
+                  ? 'wav'
+                  : 'webm';
+      const storagePath = `${lectureId}/${kind}-${Date.now()}.${ext}`;
+
+      try {
+        const { error } = await client.storage.from(bucket).upload(storagePath, buffer, {
+          contentType,
+          upsert: true,
+        });
+        if (error) {
+          res.json({ ok: false, error: error.message, publicUrl: '' });
+          return;
+        }
+        const { data: pub } = client.storage.from(bucket).getPublicUrl(storagePath);
+        res.json({ ok: true, storagePath, publicUrl: pub?.publicUrl || '' });
+      } catch (err) {
+        res.json({ ok: false, error: getErrorMessage(err), publicUrl: '' });
+      }
+    }
+  );
+
   // Transcribe audio (supports long lectures up to 250MB via Gemini Files API)
   app.post(
     '/api/lectures/transcribe',
     express.raw({ type: 'application/octet-stream', limit: '250mb' }),
     async (req, res) => {
+      const authCheck = await verifyCallerEntitlement(req);
+      if (!authCheck.ok) {
+        res.status(authCheck.status).json({ error: authCheck.error });
+        return;
+      }
       const rawMime = String(req.headers['x-mime-type'] || 'audio/webm');
       const mimeType = rawMime.split(';')[0].trim() || 'audio/webm';
       const languageMode = String(req.headers['x-language-mode'] || 'en');
@@ -437,6 +2179,11 @@ async function startServer() {
   // Analyze transcript -> Notes + Solved Assignments (with generated diagrams) + Tasks + Quiz + Live Web Research
   app.post('/api/lectures/analyze', async (req, res) => {
     try {
+      const authCheck = await verifyCallerEntitlement(req);
+      if (!authCheck.ok) {
+        res.status(authCheck.status).json({ error: authCheck.error });
+        return;
+      }
       const ai = getAI();
       const { transcript, title, languageMode = 'en', bookmarks = [] } = (req.body ?? {}) as {
         transcript?: string;
@@ -703,9 +2450,370 @@ ${transcript.slice(0, 12000)}`;
     }
   });
 
+  // Board / Notebook Photo Auto-OCR (Urdu + English + Math Formulas)
+  app.post('/api/lectures/ocr', async (req, res) => {
+    try {
+      const authCheck = await verifyCallerEntitlement(req);
+      if (!authCheck.ok) {
+        res.status(authCheck.status).json({ error: authCheck.error });
+        return;
+      }
+      const { imageBase64, imageMimeType = 'image/jpeg', languageMode = 'bilingual_ur' } = (req.body ?? {}) as {
+        imageBase64?: string;
+        imageMimeType?: string;
+        languageMode?: string;
+      };
+      if (!imageBase64) {
+        res.status(400).json({ error: 'imageBase64 is required for OCR.' });
+        return;
+      }
+      const ai = getAI();
+      const ocrPrompt =
+        languageMode === 'bilingual_ur'
+          ? 'Read all text, headings, bullet points, math equations, diagrams labels, and handwritten notes from this classroom whiteboard or notebook photo. Preserve English and Urdu text accurately as written. Output clean editable plain text with bullet points and formulas preserved.'
+          : 'Read all text, headings, bullet points, math equations, diagram labels, and handwritten notes from this classroom whiteboard or notebook photo accurately. Output clean editable plain text.';
+      const resp = await generateWithFallback(ai, {
+        timeoutMs: 25000,
+        contents: {
+          parts: [
+            { inlineData: { data: imageBase64, mimeType: imageMimeType } },
+            { text: ocrPrompt },
+          ],
+        },
+      });
+      res.json({ text: (resp.text ?? '').trim() });
+    } catch (err) {
+      console.error('OCR error:', err);
+      res.status(500).json({ error: formatCleanError(err) });
+    }
+  });
+
+  // Unified 5-in-1 Combined Smart Notes Endpoint
+  // Merges: (A) Live Audio Transcript + (B) Video Offset/Context + (C) Imported Audio Transcript + (D) Pasted Notes + (E) Board Photo OCR
+  app.post('/api/lectures/combine-smart-notes', async (req, res) => {
+    try {
+      const authCheck = await verifyCallerEntitlement(req);
+      if (!authCheck.ok) {
+        res.status(authCheck.status).json({ error: authCheck.error });
+        return;
+      }
+      const ai = getAI();
+      const {
+        title,
+        subject,
+        dateKey,
+        languageMode = 'bilingual_ur',
+        liveTranscript = '',
+        importedTranscript = '',
+        pastedEntries = [],
+        photoOcrTexts = [],
+        bookmarks = [],
+        videoRecorded = false,
+        videoStartOffsetSec = 0,
+      } = (req.body ?? {}) as {
+        title?: string;
+        subject?: string;
+        dateKey?: string;
+        languageMode?: string;
+        liveTranscript?: string;
+        importedTranscript?: string;
+        pastedEntries?: { timestampSec: number; source?: string; text: string }[];
+        photoOcrTexts?: { timestampSec: number; caption?: string; text: string }[];
+        bookmarks?: { timestampSec: number; label: string }[];
+        videoRecorded?: boolean;
+        videoStartOffsetSec?: number;
+      };
+
+      const hasAnySource =
+        liveTranscript.trim() ||
+        importedTranscript.trim() ||
+        pastedEntries.some((p) => p.text?.trim()) ||
+        photoOcrTexts.some((o) => o.text?.trim());
+
+      if (!hasAnySource) {
+        res.status(400).json({
+          error: 'At least one source (audio, imported audio, pasted text, or board photo text) is required.',
+        });
+        return;
+      }
+
+      const fmtTs = (sec: number) => {
+        const m = Math.floor((sec || 0) / 60);
+        const s = Math.floor((sec || 0) % 60);
+        return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+      };
+
+      const compiledSourcesBlock = [
+        `=== METADATA ===\nTitle: ${title || 'Untitled Lecture'}\nSubject: ${subject || 'General Lecture'}\nDate: ${dateKey || 'Today'}\nVideo Recorded: ${videoRecorded ? `Yes (started at ${fmtTs(videoStartOffsetSec)})` : 'No'}`,
+        liveTranscript.trim() ? `=== SOURCE A: LIVE RECORDED AUDIO TRANSCRIPT ===\n${liveTranscript.trim()}` : '',
+        importedTranscript.trim() ? `=== SOURCE C: IMPORTED LONG AUDIO TRACK TRANSCRIPT ===\n${importedTranscript.trim()}` : '',
+        pastedEntries.length > 0
+          ? `=== SOURCE D: PASTED CLASS NOTES (CHRONOLOGICAL) ===\n${pastedEntries
+              .map((p) => `[${fmtTs(p.timestampSec)} · ${p.source || 'Pasted'}] ${p.text}`)
+              .join('\n\n')}`
+          : '',
+        photoOcrTexts.length > 0
+          ? `=== SOURCE E: WHITEBOARD / NOTEBOOK PHOTO OCR TEXT ===\n${photoOcrTexts
+              .map((o, idx) => `[${fmtTs(o.timestampSec)} · Board Photo ${idx + 1}${o.caption ? ` - ${o.caption}` : ''}]\n${o.text}`)
+              .join('\n\n')}`
+          : '',
+        bookmarks.length > 0
+          ? `=== STUDENT HIGHLIGHT BOOKMARKS ===\n${bookmarks.map((b) => `[${fmtTs(b.timestampSec)}] ${b.label}`).join('\n')}`
+          : '',
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+
+      const langRule =
+        languageMode === 'bilingual_ur'
+          ? 'CRITICAL LANGUAGE RULE: Keep the natural Urdu + English bilingual mix exactly as teachers speak in Pakistani/South Asian classrooms (use clean Urdu script + English technical terms naturally, or clear English paired with Roman/Urdu clarity where appropriate so nothing feels lost).'
+          : 'Write crisp, well-structured academic English.';
+
+      const structuredResp = await generateWithFallback(ai, {
+        timeoutMs: 55000,
+        contents: `You are merging multiple captured sources from the SAME single lecture into ONE clean, deduplicated, chronologically ordered Smart Notes page.
+${langRule}
+
+CRITICAL MERGE RULES:
+1. Combine Live Audio transcript, Imported Audio transcript, Timestamped Pasted Notes, and Whiteboard/Notebook Photo OCR into ONE unified lecture story.
+2. DEDUPLICATE: If the teacher spoke a definition or point AND also wrote it on the whiteboard (or it appeared in pasted notes), merge them into ONE stronger, clearer bullet point — NEVER repeat the same sentence twice.
+3. ARRANGE CHRONOLOGICALLY by timestamp/flow of the lecture.
+4. Build:
+   - "summaryLines": EXACTLY 5 concise crisp summary lines covering the whole lecture.
+   - "cleanNotesPoints": Point-wise clean notes grouped by chronological lecture topic (each with optional timeHint like "00:00 - 15:20", topic title, points[], and brief explanation).
+   - "importantPoints": Key definitions, formulas, exam-critical laws, and core takeaways.
+   - "homeworkSuggestions": Any homework, assignment, reading, deadline, or teacher tip/suggestion mentioned in audio/board/notes.
+   - "notes": Compatible structured notes object (executiveSummary, sections, formulasOrFrameworks, keyTakeaways).
+   - "assignments": Any announced assignment (or 1 applied practice capstone) with full worked "solvedSolutionMarkdown" and an educational "imagePrompt".
+   - "tasks": Actionable student tasks extracted.
+   - "quiz": 8 high-yield MCQs.
+
+INPUT SOURCES:
+${compiledSourcesBlock}`,
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              refinedTitle: { type: Type.STRING },
+              summaryLines: { type: Type.ARRAY, items: { type: Type.STRING } },
+              cleanNotesPoints: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    timeHint: { type: Type.STRING },
+                    topic: { type: Type.STRING },
+                    points: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    explanation: { type: Type.STRING },
+                  },
+                  required: ['topic', 'points'],
+                },
+              },
+              importantPoints: { type: Type.ARRAY, items: { type: Type.STRING } },
+              homeworkSuggestions: { type: Type.ARRAY, items: { type: Type.STRING } },
+              notes: {
+                type: Type.OBJECT,
+                properties: {
+                  executiveSummary: { type: Type.STRING },
+                  sections: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        heading: { type: Type.STRING },
+                        keyPoints: { type: Type.ARRAY, items: { type: Type.STRING } },
+                        detailedExplanation: { type: Type.STRING },
+                        examples: { type: Type.ARRAY, items: { type: Type.STRING } },
+                      },
+                      required: ['heading', 'keyPoints', 'detailedExplanation', 'examples'],
+                    },
+                  },
+                  formulasOrFrameworks: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  keyTakeaways: { type: Type.ARRAY, items: { type: Type.STRING } },
+                },
+                required: ['executiveSummary', 'sections', 'formulasOrFrameworks', 'keyTakeaways'],
+              },
+              assignments: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    title: { type: Type.STRING },
+                    promptSummary: { type: Type.STRING },
+                    requirements: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    solvedSolutionMarkdown: { type: Type.STRING },
+                    imagePrompt: { type: Type.STRING },
+                    imageCaption: { type: Type.STRING },
+                    referencesUsed: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  },
+                  required: [
+                    'title',
+                    'promptSummary',
+                    'requirements',
+                    'solvedSolutionMarkdown',
+                    'imagePrompt',
+                    'imageCaption',
+                    'referencesUsed',
+                  ],
+                },
+              },
+              tasks: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    title: { type: Type.STRING },
+                    priority: { type: Type.STRING },
+                    dueHint: { type: Type.STRING },
+                    category: { type: Type.STRING },
+                  },
+                  required: ['title', 'priority', 'dueHint', 'category'],
+                },
+              },
+              quiz: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    question: { type: Type.STRING },
+                    options: { type: Type.ARRAY, items: { type: Type.STRING } },
+                    correctIndex: { type: Type.INTEGER },
+                    explanation: { type: Type.STRING },
+                    difficulty: { type: Type.STRING },
+                  },
+                  required: ['question', 'options', 'correctIndex', 'explanation', 'difficulty'],
+                },
+              },
+            },
+            required: [
+              'refinedTitle',
+              'summaryLines',
+              'cleanNotesPoints',
+              'importantPoints',
+              'homeworkSuggestions',
+              'notes',
+              'assignments',
+              'tasks',
+              'quiz',
+            ],
+          },
+        },
+      });
+
+      const structuredData = safeParseJson<Record<string, any>>(structuredResp.text ?? '', {});
+      if (!structuredData.notes) {
+        throw new Error('Could not merge lecture sources cleanly. Please retry.');
+      }
+
+      const summaryLines = Array.isArray(structuredData.summaryLines)
+        ? structuredData.summaryLines.slice(0, 5).map(String)
+        : [];
+      const cleanNotesPoints = Array.isArray(structuredData.cleanNotesPoints)
+        ? structuredData.cleanNotesPoints
+        : [];
+      const importantPoints = Array.isArray(structuredData.importantPoints)
+        ? structuredData.importantPoints.map(String)
+        : [];
+      const homeworkSuggestions = Array.isArray(structuredData.homeworkSuggestions)
+        ? structuredData.homeworkSuggestions.map(String)
+        : [];
+
+      const fullCleanNotesMarkdown = [
+        `# ${structuredData.refinedTitle || title || 'Combined Lecture Notes'}`,
+        '',
+        '## Summary',
+        ...summaryLines.map((l: string) => `- ${l}`),
+        '',
+        '## Full Clean Notes (Point-Wise)',
+        ...cleanNotesPoints.flatMap((grp: { timeHint?: string; topic: string; points: string[]; explanation?: string }) => [
+          `### ${grp.timeHint ? `[${grp.timeHint}] ` : ''}${grp.topic}`,
+          ...(grp.points || []).map((p) => `- ${p}`),
+          ...(grp.explanation ? ['', grp.explanation] : []),
+          '',
+        ]),
+        '## Important Points & Definitions',
+        ...importantPoints.map((p: string) => `- ${p}`),
+        '',
+        '## Homework & Teacher Suggestions',
+        ...homeworkSuggestions.map((h: string) => `- ${h}`),
+      ].join('\n');
+
+      // Generate supporting assignment diagrams (skip web search if quota cooled down)
+      const assignments = Array.isArray(structuredData.assignments) ? structuredData.assignments : [];
+      const enrichedAssignments = await Promise.all(
+        assignments.map(async (a: Record<string, unknown>, idx: number) => {
+          let generatedImageUrl: string | undefined;
+          if (idx < 1 && typeof a.imagePrompt === 'string' && a.imagePrompt.trim()) {
+            const img = await generateDiagramImage(ai, a.imagePrompt, '4:3');
+            if (img) generatedImageUrl = img;
+          }
+          return {
+            id: `asg-${Date.now()}-${idx}`,
+            title: String(a.title || `Assignment ${idx + 1}`),
+            promptSummary: String(a.promptSummary || ''),
+            requirements: Array.isArray(a.requirements) ? a.requirements.map(String) : [],
+            solvedSolutionMarkdown: String(a.solvedSolutionMarkdown || ''),
+            imagePrompt: String(a.imagePrompt || ''),
+            imageCaption: String(a.imageCaption || 'Supporting technical diagram'),
+            generatedImageUrl,
+            referencesUsed: Array.isArray(a.referencesUsed) ? a.referencesUsed.map(String) : [],
+          };
+        })
+      );
+
+      res.json({
+        refinedTitle: structuredData.refinedTitle || title || 'Combined Lecture Notes',
+        summaryLines,
+        cleanNotesPoints,
+        importantPoints,
+        homeworkSuggestions,
+        fullCleanNotesMarkdown,
+        notes: structuredData.notes,
+        assignments: enrichedAssignments,
+        tasks: Array.isArray(structuredData.tasks)
+          ? structuredData.tasks.map((t: Record<string, unknown>, idx: number) => ({
+              id: `task-${Date.now()}-${idx}`,
+              title: String(t.title || ''),
+              priority: t.priority === 'high' || t.priority === 'low' ? t.priority : 'medium',
+              dueHint: String(t.dueHint || 'This week'),
+              category:
+                t.category === 'assignment' ||
+                t.category === 'study' ||
+                t.category === 'research' ||
+                t.category === 'followup'
+                  ? t.category
+                  : 'study',
+              completed: false,
+              createdAt: Date.now(),
+            }))
+          : [],
+        quiz: Array.isArray(structuredData.quiz)
+          ? structuredData.quiz.map((q: Record<string, unknown>, idx: number) => ({
+              id: `q-${Date.now()}-${idx}`,
+              question: String(q.question || ''),
+              options: Array.isArray(q.options) ? q.options.map(String) : [],
+              correctIndex: typeof q.correctIndex === 'number' ? q.correctIndex : 0,
+              explanation: String(q.explanation || ''),
+              difficulty: q.difficulty === 'easy' || q.difficulty === 'hard' ? q.difficulty : 'medium',
+            }))
+          : [],
+      });
+    } catch (err) {
+      console.error('Combine smart notes error:', err);
+      res.status(500).json({ error: formatCleanError(err) });
+    }
+  });
+
   // Daily Multi-Subject Calendar Digest (synthesizes all lectures recorded in a 24-hour cycle)
   app.post('/api/calendar/daily-digest', async (req, res) => {
     try {
+      const authCheck = await verifyCallerEntitlement(req);
+      if (!authCheck.ok) {
+        res.status(authCheck.status).json({ error: authCheck.error });
+        return;
+      }
       const ai = getAI();
       const { dateKey, dayName, items = [] } = (req.body ?? {}) as {
         dateKey?: string;
@@ -765,6 +2873,11 @@ Produce:
   // Unified Dispatcher for all 12 Professional AI Tools
   app.post('/api/tools/run', async (req, res) => {
     try {
+      const authCheck = await verifyCallerEntitlement(req);
+      if (!authCheck.ok) {
+        res.status(authCheck.status).json({ error: authCheck.error });
+        return;
+      }
       const ai = getAI();
       const { toolId, prompt, inputText, secondaryInput, aspectRatio, imageBase64, imageMimeType } = (req.body ?? {}) as {
         toolId: string;
@@ -775,6 +2888,15 @@ Produce:
         imageBase64?: string;
         imageMimeType?: string;
       };
+
+      if (!authCheck.ctx.allowedTools.has(toolId)) {
+        res.status(403).json({
+          error: authCheck.ctx.authenticated
+            ? `Tool "${toolId}" is locked on your current plan (${authCheck.ctx.planId}). Please upgrade or contact Admin.`
+            : `Please sign in and upgrade from the Free Plan to unlock "${toolId}".`,
+        });
+        return;
+      }
 
       switch (toolId) {
         case 'image-to-writing': {
@@ -1063,12 +3185,39 @@ ${inputText}`,
               },
             })
           );
-          const audioBase64 = resp.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+          const audioPart = resp.candidates?.[0]?.content?.parts?.[0]?.inlineData;
+          const audioBase64 = audioPart?.data;
           if (!audioBase64) {
             res.status(502).json({ error: 'TTS model did not return audio data.' });
             return;
           }
-          res.json({ kind: 'audio', audioDataUrl: `data:audio/wav;base64,${audioBase64}`, voiceName });
+          const rawBuf = Buffer.from(audioBase64, 'base64');
+          const mime = String(audioPart?.mimeType || '');
+          const isAlreadyWav =
+            rawBuf.length > 12 &&
+            rawBuf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+            rawBuf.subarray(8, 12).toString('ascii') === 'WAVE';
+          let audioDataUrl = `data:${mime && !/pcm|l16/i.test(mime) ? mime : 'audio/wav'};base64,${audioBase64}`;
+          if (!isAlreadyWav && (!mime || /pcm|l16/i.test(mime))) {
+            const rateMatch = mime.match(/rate=(\d+)/i);
+            const sampleRate = rateMatch ? Number(rateMatch[1]) : 24000;
+            const wavHeader = Buffer.alloc(44);
+            wavHeader.write('RIFF', 0);
+            wavHeader.writeUInt32LE(36 + rawBuf.length, 4);
+            wavHeader.write('WAVE', 8);
+            wavHeader.write('fmt ', 12);
+            wavHeader.writeUInt32LE(16, 16);
+            wavHeader.writeUInt16LE(1, 20); // PCM
+            wavHeader.writeUInt16LE(1, 22); // mono
+            wavHeader.writeUInt32LE(sampleRate, 24);
+            wavHeader.writeUInt32LE(sampleRate * 2, 28);
+            wavHeader.writeUInt16LE(2, 32);
+            wavHeader.writeUInt16LE(16, 34);
+            wavHeader.write('data', 36);
+            wavHeader.writeUInt32LE(rawBuf.length, 40);
+            audioDataUrl = `data:audio/wav;base64,${Buffer.concat([wavHeader, rawBuf]).toString('base64')}`;
+          }
+          res.json({ kind: 'audio', audioDataUrl, voiceName });
           return;
         }
 
