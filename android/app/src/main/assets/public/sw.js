@@ -89,8 +89,11 @@ define(['./workbox-afac4cd2'], (function (workbox) { 'use strict';
     "url": "pwa-192x192.png",
     "revision": "e0abb77f67377f8d777a9e4d16e829f7"
   }, {
+    "url": "privacy.html",
+    "revision": "c9c5f07c79b9387aa9bf42862cdda037"
+  }, {
     "url": "index.html",
-    "revision": "f4700bf1ddef85328053cefb341e5e9b"
+    "revision": "c37a17d7aa64af538d3295ab0131fa18"
   }, {
     "url": "icon.svg",
     "revision": "57bf817ed8fae6103a554a8f2a60e0f3"

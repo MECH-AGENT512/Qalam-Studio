@@ -1020,6 +1020,15 @@ async function startServer() {
     res.status(204).end();
   });
 
+  app.get('/privacy.html', (_req, res) => {
+    const privacyPath = path.resolve(process.cwd(), 'public/privacy.html');
+    if (fs.existsSync(privacyPath)) {
+      res.type('html').sendFile(privacyPath);
+      return;
+    }
+    res.status(404).send('Privacy policy not found.');
+  });
+
   // =========================================================================
   // AUTH, ACCOUNTS, PUBLIC PAYOUT DETAILS & ADMIN SECURITY CONSOLE
   // =========================================================================
