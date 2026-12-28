@@ -112,7 +112,13 @@ interface VerifiedEntitlementContext {
 // =========================================================================
 // HARDENED SERVER-SIDE AUTH, SESSIONS, ENTITLEMENTS & PAYOUT SETTINGS
 // =========================================================================
-const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+const ENV_SESSION_SECRET = (process.env.SESSION_SECRET || '').trim();
+if (!ENV_SESSION_SECRET) {
+  console.warn(
+    '[Qalam Studio] WARNING: SESSION_SECRET env var is not set. Using ephemeral random secret — user sessions will reset on server restart. Set SESSION_SECRET in your host environment.'
+  );
+}
+const SESSION_SECRET = ENV_SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 interface AuthAccount {
@@ -170,9 +176,6 @@ const DEFAULT_PAYOUT_CONFIG: PayoutSettings = {
   supportEmail: ADMIN_EMAIL,
 };
 
-const DATA_DIR = path.join(process.cwd(), '.qalam-data');
-const DATA_FILE = path.join(DATA_DIR, 'store.json');
-
 const authAccounts = new Map<string, AuthAccount>();
 const localPayments = new Map<string, PaymentRecord>();
 const userCloudBackups = new Map<string, UserCloudBackup>();
@@ -180,68 +183,209 @@ const loginFailBuckets = new Map<string, { count: number; resetAt: number }>();
 let claimedAdminPasswordHash: string | null = null;
 let currentPayoutSettings: PayoutSettings = { ...DEFAULT_PAYOUT_CONFIG };
 
-function loadPersistedServerState(): void {
+// Keep Supabase as the primary durable backend store.
+// In-memory Maps serve strictly as a hot cache / temporary fallback when Supabase is unreachable.
+function schedulePersistServerState(): void {
+  // No-op for local JSON file — durable persistence now lives in Supabase tables
+  // (users, payments, subjects, lectures, app_settings).
+}
+
+function isMissingColumnError(err: { code?: string; message?: string } | null): boolean {
+  if (!err) return false;
+  const msg = `${err.code || ''} ${err.message || ''}`;
+  return msg.includes('PGRST204') || msg.includes('42703') || /column .* does not exist/i.test(msg);
+}
+
+function mapSupabaseRowToAuthAccount(row: Record<string, unknown>): AuthAccount | null {
+  const email = String(row.email || '').trim().toLowerCase();
+  if (!email) return null;
+  const createdTs = row.created_at ? Date.parse(String(row.created_at)) || Date.now() : Date.now();
+  const updatedTs = row.updated_at ? Date.parse(String(row.updated_at)) || Date.now() : Date.now();
+  return {
+    id: String(row.id || `usr_${crypto.randomBytes(6).toString('hex')}`),
+    email,
+    name: String(row.name || email.split('@')[0]),
+    passwordHash: String(row.password_hash || ''),
+    planId: normalizePlanId(row.plan),
+    country: String(row.country || 'Pakistan'),
+    educationLevel: String(row.education_level || 'Undergraduate'),
+    institution: String(row.institution || ''),
+    paymentMethod: String(row.payment_method || ''),
+    accessStatus: String(row.access_status || 'active') === 'suspended' ? 'suspended' : 'active',
+    toolOverrides: Array.isArray(row.tool_overrides)
+      ? row.tool_overrides.map((x) => String(x)).filter((x) => PLAN_INCLUDED_TOOLS.pro.includes(x))
+      : [],
+    blockedTools: Array.isArray(row.blocked_tools)
+      ? row.blocked_tools.map((x) => String(x)).filter((x) => PLAN_INCLUDED_TOOLS.pro.includes(x))
+      : [],
+    createdAt: createdTs,
+    updatedAt: updatedTs,
+  };
+}
+
+async function loadAppSettingFromSupabase<T = Record<string, unknown>>(key: string): Promise<T | null> {
+  const { client, configured } = getSupabaseServer();
+  if (!configured || !client) return null;
   try {
-    if (!fs.existsSync(DATA_FILE)) return;
-    const raw = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')) as Record<string, unknown>;
-    if (typeof raw.claimedAdminPasswordHash === 'string' && raw.claimedAdminPasswordHash) {
-      claimedAdminPasswordHash = raw.claimedAdminPasswordHash;
-    }
-    if (raw.payoutSettings && typeof raw.payoutSettings === 'object') {
-      const ps = raw.payoutSettings as Record<string, unknown>;
-      currentPayoutSettings = {
-        accountTitle: String(ps.accountTitle || DEFAULT_PAYOUT_CONFIG.accountTitle).slice(0, 120),
-        bankName: String(ps.bankName || DEFAULT_PAYOUT_CONFIG.bankName).slice(0, 120),
-        ibanOrAccount: String(ps.ibanOrAccount || DEFAULT_PAYOUT_CONFIG.ibanOrAccount).slice(0, 80),
-        supportEmail: ADMIN_EMAIL,
-      };
-    }
-    if (Array.isArray(raw.accounts)) {
-      for (const a of raw.accounts as AuthAccount[]) {
-        if (a && a.email) authAccounts.set(String(a.email).toLowerCase(), a);
-      }
-    }
-    if (Array.isArray(raw.payments)) {
-      for (const p of raw.payments as PaymentRecord[]) {
-        if (p && p.id) localPayments.set(String(p.id), p);
-      }
-    }
-    if (raw.backups && typeof raw.backups === 'object') {
-      for (const [email, bk] of Object.entries(raw.backups as Record<string, UserCloudBackup>)) {
-        if (email && bk && Array.isArray(bk.subjects) && Array.isArray(bk.lectures)) {
-          userCloudBackups.set(email.toLowerCase(), bk);
-        }
-      }
-    }
+    const { data, error } = await client
+      .from('app_settings')
+      .select('value')
+      .eq('key', key)
+      .maybeSingle();
+    if (error || !data || !data.value) return null;
+    return data.value as T;
   } catch {
-    // ignore corrupt local store and start fresh safely
+    return null;
   }
 }
 
-let persistTimer: NodeJS.Timeout | null = null;
-function schedulePersistServerState(): void {
-  if (persistTimer) return;
-  persistTimer = setTimeout(() => {
-    persistTimer = null;
-    try {
-      fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
-      const payload = {
-        claimedAdminPasswordHash,
-        payoutSettings: currentPayoutSettings,
-        accounts: [...authAccounts.values()],
-        payments: [...localPayments.values()],
-        backups: Object.fromEntries(userCloudBackups.entries()),
-      };
-      const tmp = `${DATA_FILE}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(payload), { encoding: 'utf8', mode: 0o600 });
-      fs.renameSync(tmp, DATA_FILE);
-    } catch {
-      // non-fatal on read-only filesystems
+async function saveAppSettingToSupabase(key: string, value: Record<string, unknown>): Promise<boolean> {
+  const { client, configured } = getSupabaseServer();
+  if (!configured || !client) return false;
+  try {
+    const { error } = await client
+      .from('app_settings')
+      .upsert({ key, value, updated_at: new Date().toISOString() }, { onConflict: 'key' });
+    if (error) {
+      console.warn(`[Qalam Studio] Failed to save app_settings.${key} to Supabase:`, error.message);
+      return false;
     }
-  }, 120);
+    return true;
+  } catch (err) {
+    console.warn(`[Qalam Studio] Supabase unreachable while saving app_settings.${key}:`, getErrorMessage(err));
+    return false;
+  }
 }
 
-loadPersistedServerState();
+async function loadPayoutSettingsFromSupabase(): Promise<PayoutSettings> {
+  const val = await loadAppSettingFromSupabase<Partial<PayoutSettings>>('payout_settings');
+  if (val && typeof val === 'object') {
+    currentPayoutSettings = {
+      accountTitle: String(val.accountTitle || DEFAULT_PAYOUT_CONFIG.accountTitle).slice(0, 120),
+      bankName: String(val.bankName || DEFAULT_PAYOUT_CONFIG.bankName).slice(0, 120),
+      ibanOrAccount: String(val.ibanOrAccount || DEFAULT_PAYOUT_CONFIG.ibanOrAccount).slice(0, 80),
+      supportEmail: ADMIN_EMAIL,
+    };
+  }
+  return currentPayoutSettings;
+}
+
+async function savePayoutSettingsToSupabase(settings: PayoutSettings): Promise<boolean> {
+  currentPayoutSettings = { ...settings, supportEmail: ADMIN_EMAIL };
+  return saveAppSettingToSupabase('payout_settings', {
+    accountTitle: currentPayoutSettings.accountTitle,
+    bankName: currentPayoutSettings.bankName,
+    ibanOrAccount: currentPayoutSettings.ibanOrAccount,
+    supportEmail: ADMIN_EMAIL,
+  });
+}
+
+async function loadAdminHashFromSupabase(): Promise<string | null> {
+  const val = await loadAppSettingFromSupabase<{ passwordHash?: string }>('admin_credentials');
+  if (val && typeof val.passwordHash === 'string' && val.passwordHash) {
+    claimedAdminPasswordHash = val.passwordHash;
+  }
+  return claimedAdminPasswordHash;
+}
+
+async function saveAdminHashToSupabase(hash: string): Promise<boolean> {
+  claimedAdminPasswordHash = hash;
+  return saveAppSettingToSupabase('admin_credentials', {
+    email: ADMIN_EMAIL,
+    passwordHash: hash,
+    updatedAt: new Date().toISOString(),
+  });
+}
+
+async function loadAuthAccountFromSupabase(email: string): Promise<AuthAccount | null> {
+  const cleanEmail = email.trim().toLowerCase();
+  const { client, configured } = getSupabaseServer();
+  if (configured && client) {
+    try {
+      const { data, error } = await client
+        .from('users')
+        .select('*')
+        .eq('email', cleanEmail)
+        .maybeSingle();
+      if (!error && data) {
+        const mapped = mapSupabaseRowToAuthAccount(data as Record<string, unknown>);
+        if (mapped) {
+          const existingMem = authAccounts.get(cleanEmail);
+          // Preserve cached passwordHash only if Supabase row hasn't run migration yet
+          if (!mapped.passwordHash && existingMem?.passwordHash) {
+            mapped.passwordHash = existingMem.passwordHash;
+          }
+          authAccounts.set(cleanEmail, mapped);
+          return mapped;
+        }
+      }
+    } catch {
+      // fallback cleanly to memory cache below
+    }
+  }
+  return authAccounts.get(cleanEmail) || null;
+}
+
+async function saveAuthAccountToSupabase(acct: AuthAccount): Promise<boolean> {
+  authAccounts.set(acct.email.toLowerCase(), acct);
+  const { client, configured } = getSupabaseServer();
+  if (!configured || !client) return false;
+  const fullPayload = {
+    id: acct.id,
+    name: acct.name,
+    email: acct.email.toLowerCase(),
+    plan: planLabel(acct.planId),
+    country: acct.country,
+    education_level: acct.educationLevel,
+    institution: acct.institution,
+    payment_method: acct.paymentMethod,
+    password_hash: acct.passwordHash,
+    access_status: acct.accessStatus,
+    tool_overrides: acct.toolOverrides,
+    blocked_tools: acct.blockedTools,
+    updated_at: new Date().toISOString(),
+  };
+  try {
+    let { error } = await client.from('users').upsert(fullPayload, { onConflict: 'email' });
+    if (error && isMissingColumnError(error)) {
+      console.warn('[Qalam Studio] Run updated supabase-schema.sql to enable full user auth persistence columns.');
+      const legacyPayload = {
+        id: acct.id,
+        name: acct.name,
+        email: acct.email.toLowerCase(),
+        plan: planLabel(acct.planId),
+        country: acct.country,
+        education_level: acct.educationLevel,
+        institution: acct.institution,
+        updated_at: new Date().toISOString(),
+      };
+      ({ error } = await client.from('users').upsert(legacyPayload, { onConflict: 'email' }));
+    }
+    if (error) {
+      console.warn('[Qalam Studio] Failed to save user to Supabase:', error.message);
+      return false;
+    }
+    return true;
+  } catch (err) {
+    console.warn('[Qalam Studio] Supabase unreachable while saving user:', getErrorMessage(err));
+    return false;
+  }
+}
+
+async function hydrateServerStateFromSupabase(): Promise<void> {
+  const { configured } = getSupabaseServer();
+  if (!configured) {
+    console.warn('[Qalam Studio] SUPABASE_URL / SUPABASE_ANON_KEY not set. Accounts will use temporary memory only until configured.');
+    return;
+  }
+  try {
+    await Promise.all([loadPayoutSettingsFromSupabase(), loadAdminHashFromSupabase()]);
+  } catch (err) {
+    console.warn('[Qalam Studio] Initial Supabase hydration skipped:', getErrorMessage(err));
+  }
+}
+
+void hydrateServerStateFromSupabase();
 
 function hashPassword(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
@@ -834,6 +978,7 @@ async function startServer() {
   app.use((req, res, next) => {
     const origin = String(req.headers.origin || '');
     const allowedOrigin =
+      origin === 'https://qalamstudio.netlify.app' ||
       origin === 'https://localhost' ||
       origin === 'http://localhost' ||
       origin === 'capacitor://localhost' ||
@@ -847,7 +992,7 @@ async function startServer() {
     } else if (!origin) {
       res.setHeader('Access-Control-Allow-Origin', '*');
     }
-    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PATCH,DELETE,OPTIONS');
+    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
     res.setHeader(
       'Access-Control-Allow-Headers',
       'Authorization, Content-Type, x-mime-type, x-language-mode, x-lecture-id, x-media-kind'
@@ -878,7 +1023,8 @@ async function startServer() {
   // =========================================================================
   // AUTH, ACCOUNTS, PUBLIC PAYOUT DETAILS & ADMIN SECURITY CONSOLE
   // =========================================================================
-  app.get('/api/auth/status', (_req, res) => {
+  app.get('/api/auth/status', async (_req, res) => {
+    await loadAdminHashFromSupabase();
     res.json({
       adminConfigured: isAdminConfigured(),
       adminEnvLocked: Boolean((process.env.ADMIN_PASSCODE || '').trim()),
@@ -887,7 +1033,8 @@ async function startServer() {
     });
   });
 
-  app.post('/api/auth/admin-claim', (req, res) => {
+  app.post('/api/auth/admin-claim', async (req, res) => {
+    await loadAdminHashFromSupabase();
     if (isAdminConfigured()) {
       res.status(409).json({
         error: 'Admin password is already configured. Please use Sign In instead.',
@@ -904,8 +1051,8 @@ async function startServer() {
       res.status(400).json({ error: 'Choose an admin password of at least 8 characters.' });
       return;
     }
-    claimedAdminPasswordHash = hashPassword(password);
-    schedulePersistServerState();
+    const hash = hashPassword(password);
+    await saveAdminHashToSupabase(hash);
     const token = signSessionToken({ uid: 'admin_primary', email: ADMIN_EMAIL, isAdmin: true });
     res.json({
       ok: true,
@@ -958,30 +1105,17 @@ async function startServer() {
       res.status(400).json({ error: 'Password must be at least 6 characters.' });
       return;
     }
-    if (authAccounts.has(email)) {
+    const existingAcct = await loadAuthAccountFromSupabase(email);
+    if (existingAcct && existingAcct.passwordHash) {
       res.status(409).json({ error: 'An account with this email already exists. Please Sign In.' });
       return;
     }
 
     const now = Date.now();
-    // Preserve plan if Admin already approved this email in Supabase
-    let initialPlan: 'free' | 'student' | 'research' | 'pro' = 'free';
-    const { client, configured } = getSupabaseServer();
-    if (configured && client) {
-      try {
-        const { data: existingRow } = await client
-          .from('users')
-          .select('plan')
-          .eq('email', email)
-          .maybeSingle();
-        if (existingRow?.plan) initialPlan = normalizePlanId(existingRow.plan);
-      } catch {
-        // fallback cleanly to Free
-      }
-    }
-
+    // Preserve plan & overrides if Admin already pre-approved this email in Supabase
+    const initialPlan: 'free' | 'student' | 'research' | 'pro' = existingAcct?.planId || 'free';
     const acct: AuthAccount = {
-      id: `usr_${crypto.randomBytes(6).toString('hex')}`,
+      id: existingAcct?.id || `usr_${crypto.randomBytes(6).toString('hex')}`,
       email,
       name,
       passwordHash: hashPassword(password),
@@ -990,34 +1124,13 @@ async function startServer() {
       educationLevel,
       institution,
       paymentMethod,
-      accessStatus: 'active',
-      toolOverrides: [],
-      blockedTools: [],
-      createdAt: now,
+      accessStatus: existingAcct?.accessStatus || 'active',
+      toolOverrides: existingAcct?.toolOverrides || [],
+      blockedTools: existingAcct?.blockedTools || [],
+      createdAt: existingAcct?.createdAt || now,
       updatedAt: now,
     };
-    authAccounts.set(email, acct);
-    schedulePersistServerState();
-
-    if (configured && client) {
-      try {
-        await client.from('users').upsert(
-          {
-            id: acct.id,
-            name: acct.name,
-            email: acct.email,
-            plan: planLabel(acct.planId),
-            country: acct.country,
-            education_level: acct.educationLevel,
-            institution: acct.institution,
-            updated_at: new Date().toISOString(),
-          },
-          { onConflict: 'email' }
-        );
-      } catch {
-        // non-fatal sync warning
-      }
-    }
+    await saveAuthAccountToSupabase(acct);
 
     const token = signSessionToken({ uid: acct.id, email: acct.email, isAdmin: false });
     res.json({ ok: true, token, user: toSafeUserDto(acct) });
@@ -1034,8 +1147,9 @@ async function startServer() {
       return;
     }
 
-    // Admin authentication (strictly server-verified via env passcode or one-time claimed scrypt hash)
+    // Admin authentication (strictly server-verified via env passcode or Supabase-persisted scrypt hash)
     if (email === ADMIN_EMAIL) {
+      await loadAdminHashFromSupabase();
       if (!isAdminConfigured()) {
         res.status(409).json({
           error: 'Admin password has not been set yet. Complete First-Run Admin Setup below.',
@@ -1077,8 +1191,8 @@ async function startServer() {
       return;
     }
 
-    const acct = authAccounts.get(email);
-    if (!acct || !verifyPassword(password, acct.passwordHash)) {
+    const acct = await loadAuthAccountFromSupabase(email);
+    if (!acct || !acct.passwordHash || !verifyPassword(password, acct.passwordHash)) {
       recordAuthFailure(rlKey);
       res.status(401).json({ error: 'Invalid email or password.' });
       return;
@@ -1088,21 +1202,6 @@ async function startServer() {
       return;
     }
     clearAuthFailure(rlKey);
-
-    // Refresh latest plan from Supabase if available
-    const { client, configured } = getSupabaseServer();
-    if (configured && client) {
-      try {
-        const { data: row } = await client
-          .from('users')
-          .select('plan')
-          .eq('email', email)
-          .maybeSingle();
-        if (row?.plan) acct.planId = normalizePlanId(row.plan);
-      } catch {
-        // ignore transient DB read error
-      }
-    }
 
     const token = signSessionToken({ uid: acct.id, email: acct.email, isAdmin: false });
     res.json({ ok: true, token, user: toSafeUserDto(acct) });
@@ -1134,7 +1233,7 @@ async function startServer() {
       });
       return;
     }
-    const acct = authAccounts.get(authCheck.ctx.email);
+    const acct = await loadAuthAccountFromSupabase(authCheck.ctx.email);
     if (acct) {
       res.json({ ok: true, user: toSafeUserDto(acct) });
       return;
@@ -1154,11 +1253,13 @@ async function startServer() {
     });
   });
 
-  app.get('/api/payout-settings', (_req, res) => {
-    res.json({ ok: true, settings: currentPayoutSettings });
+  app.get('/api/payout-settings', async (_req, res) => {
+    const settings = await loadPayoutSettingsFromSupabase();
+    res.json({ ok: true, settings });
   });
 
   app.get('/api/admin/overview', async (req, res) => {
+    await loadPayoutSettingsFromSupabase();
     const authCheck = await verifyCallerEntitlement(req);
     if (!authCheck.ok || !authCheck.ctx.isAdmin) {
       res.status(403).json({ error: 'Admin access required.' });
@@ -1184,24 +1285,13 @@ async function startServer() {
         for (const u of dbUsers || []) {
           const email = String(u.email || '').toLowerCase();
           if (!email) continue;
-          const mem = authAccounts.get(email);
-          const planId = mem ? mem.planId : normalizePlanId(u.plan);
-          usersByEmail.set(email, {
-            id: u.id,
-            email,
-            name: u.name || mem?.name || email.split('@')[0],
-            planId,
-            planLabel: planLabel(planId),
-            country: u.country || mem?.country || 'Pakistan',
-            educationLevel: u.education_level || mem?.educationLevel || 'Undergraduate',
-            institution: u.institution || mem?.institution || '',
-            accessStatus: mem?.accessStatus || 'active',
-            toolOverrides: mem?.toolOverrides || [],
-            blockedTools: mem?.blockedTools || [],
-            allowedTools: mem
-              ? resolveAccountAllowedTools(mem, false)
-              : [...(PLAN_INCLUDED_TOOLS[planId] || PLAN_INCLUDED_TOOLS.free)],
-          });
+          const mapped = mapSupabaseRowToAuthAccount(u as Record<string, unknown>);
+          if (mapped) {
+            const mem = authAccounts.get(email);
+            if (!mapped.passwordHash && mem?.passwordHash) mapped.passwordHash = mem.passwordHash;
+            authAccounts.set(email, mapped);
+            usersByEmail.set(email, toSafeUserDto(mapped));
+          }
         }
         for (const p of dbPayments || []) {
           const id = String(p.id);
@@ -1254,7 +1344,7 @@ async function startServer() {
       ? body.blockedTools.map((x) => String(x)).filter((x) => PLAN_INCLUDED_TOOLS.pro.includes(x))
       : undefined;
 
-    let acct = authAccounts.get(email);
+    let acct = await loadAuthAccountFromSupabase(email);
     if (!acct) {
       acct = {
         id: `usr_${crypto.randomBytes(6).toString('hex')}`,
@@ -1272,7 +1362,6 @@ async function startServer() {
         createdAt: Date.now(),
         updatedAt: Date.now(),
       };
-      authAccounts.set(email, acct);
     } else {
       if (planId) acct.planId = planId;
       if (accessStatus) acct.accessStatus = accessStatus;
@@ -1281,28 +1370,7 @@ async function startServer() {
       acct.updatedAt = Date.now();
     }
 
-    const { client, configured } = getSupabaseServer();
-    if (configured && client) {
-      try {
-        await client.from('users').upsert(
-          {
-            id: acct.id,
-            name: acct.name,
-            email: acct.email,
-            plan: planLabel(acct.planId),
-            country: acct.country,
-            education_level: acct.educationLevel,
-            institution: acct.institution,
-            updated_at: new Date().toISOString(),
-          },
-          { onConflict: 'email' }
-        );
-      } catch {
-        // non-fatal
-      }
-    }
-
-    schedulePersistServerState();
+    await saveAuthAccountToSupabase(acct);
     res.json({ ok: true, user: toSafeUserDto(acct) });
   });
 
@@ -1348,15 +1416,15 @@ async function startServer() {
       }
     }
 
-    // Automatically activate plan when Admin approves receipt!
+    // Automatically activate plan in Supabase when Admin approves receipt!
     if (status === 'Approved' && payEmail && payPlan !== 'free') {
-      const acct = authAccounts.get(payEmail);
+      const acct = await loadAuthAccountFromSupabase(payEmail);
       if (acct) {
         acct.planId = payPlan;
         acct.accessStatus = 'active';
         acct.updatedAt = Date.now();
-      }
-      if (configured && client) {
+        await saveAuthAccountToSupabase(acct);
+      } else if (configured && client) {
         try {
           await client
             .from('users')
@@ -1368,7 +1436,6 @@ async function startServer() {
       }
     }
 
-    schedulePersistServerState();
     res.json({ ok: true, id, status, userEmail: payEmail, activatedPlan: status === 'Approved' ? payPlan : null });
   });
 
@@ -1379,14 +1446,14 @@ async function startServer() {
       return;
     }
     const body = (req.body ?? {}) as Record<string, unknown>;
-    currentPayoutSettings = {
+    const nextSettings: PayoutSettings = {
       accountTitle: String(body.accountTitle || currentPayoutSettings.accountTitle).trim().slice(0, 120),
       bankName: String(body.bankName || currentPayoutSettings.bankName).trim().slice(0, 120),
       ibanOrAccount: String(body.ibanOrAccount || currentPayoutSettings.ibanOrAccount).trim().slice(0, 80),
       supportEmail: ADMIN_EMAIL,
     };
-    schedulePersistServerState();
-    res.json({ ok: true, settings: currentPayoutSettings });
+    const persisted = await savePayoutSettingsToSupabase(nextSettings);
+    res.json({ ok: true, settings: nextSettings, persistedToSupabase: persisted });
   });
 
   // =========================================================================
@@ -1607,32 +1674,45 @@ async function startServer() {
       res.json({ ok: true, configured: false, row: recPay });
       return;
     }
-    const { data, error } = await client
-      .from('payments')
-      .upsert(
-        {
-          id: recPay.id,
-          user_email: recPay.user_email,
-          user_name: recPay.user_name,
-          plan_name: recPay.plan_name,
-          tid: recPay.tid,
-          sender_number: recPay.sender_number,
-          status: recPay.status,
-          country: recPay.country,
-          payment_method: recPay.payment_method,
-          amount_display: recPay.amount_display,
-          admin_note: recPay.admin_note,
-          updated_at: recPay.updated_at,
-        },
-        { onConflict: 'id' }
-      )
-      .select()
-      .maybeSingle();
+    const fullPayRow = {
+      id: recPay.id,
+      user_email: recPay.user_email,
+      user_name: recPay.user_name,
+      plan_name: recPay.plan_name,
+      plan_id: recPay.plan_id,
+      tid: recPay.tid,
+      sender_number: recPay.sender_number,
+      status: recPay.status,
+      country: recPay.country,
+      payment_method: recPay.payment_method,
+      amount_display: recPay.amount_display,
+      admin_note: recPay.admin_note,
+      receipt_image: recPay.receipt_image || '',
+      updated_at: recPay.updated_at,
+    };
+    let { data, error } = await client.from('payments').upsert(fullPayRow, { onConflict: 'id' }).select().maybeSingle();
+    if (error && isMissingColumnError(error)) {
+      const legacyPayRow = {
+        id: recPay.id,
+        user_email: recPay.user_email,
+        user_name: recPay.user_name,
+        plan_name: recPay.plan_name,
+        tid: recPay.tid,
+        sender_number: recPay.sender_number,
+        status: recPay.status,
+        country: recPay.country,
+        payment_method: recPay.payment_method,
+        amount_display: recPay.amount_display,
+        admin_note: recPay.admin_note,
+        updated_at: recPay.updated_at,
+      };
+      ({ data, error } = await client.from('payments').upsert(legacyPayRow, { onConflict: 'id' }).select().maybeSingle());
+    }
     if (error) {
       res.json({ ok: true, tableReady: !isMissingTableError(error), error: error.message, row: recPay });
       return;
     }
-    res.json({ ok: true, row: data || recPay });
+    res.json({ ok: true, row: data ? { ...data, receipt_image: data.receipt_image || recPay.receipt_image || '' } : recPay });
   });
 
   app.patch('/api/supabase/payments/:id', async (req, res) => {
@@ -1668,17 +1748,27 @@ async function startServer() {
     res.json({ ok: true, row: data });
   });
 
-  // 3. Subjects table sync (name, color)
-  app.get('/api/supabase/subjects', async (_req, res) => {
+  // 3. Subjects table sync (name, color, user_email, date_added)
+  app.get('/api/supabase/subjects', async (req, res) => {
+    const authCheck = await verifyCallerEntitlement(req);
     const { client, configured } = getSupabaseServer();
     if (!configured || !client) {
       res.json({ ok: false, configured: false, rows: [] });
       return;
     }
-    const { data, error } = await client
-      .from('subjects')
-      .select('*')
-      .order('created_at', { ascending: true });
+    const email = authCheck.ok && authCheck.ctx.authenticated ? String(authCheck.ctx.email || '').toLowerCase() : '';
+    const dateFilter = typeof req.query.date === 'string' ? req.query.date.trim() : '';
+    let q = client.from('subjects').select('*').order('created_at', { ascending: true }).limit(200);
+    if (email && !(authCheck.ok && authCheck.ctx.isAdmin)) {
+      q = q.or(`user_email.eq.${email},user_email.eq.,user_email.is.null`);
+    }
+    if (dateFilter && /^\d{4}-\d{2}-\d{2}$/.test(dateFilter)) {
+      q = q.eq('date_added', dateFilter);
+    }
+    let { data, error } = await q;
+    if (error && isMissingColumnError(error)) {
+      ({ data, error } = await client.from('subjects').select('*').order('created_at', { ascending: true }).limit(200));
+    }
     if (error) {
       res.json({ ok: false, tableReady: !isMissingTableError(error), error: error.message, rows: [] });
       return;
@@ -1687,11 +1777,17 @@ async function startServer() {
   });
 
   app.post('/api/supabase/subjects', async (req, res) => {
+    const authCheck = await verifyCallerEntitlement(req);
+    if (!authCheck.ok || !authCheck.ctx.authenticated || !authCheck.ctx.email) {
+      res.status(401).json({ ok: false, error: 'Sign in required to save subjects to cloud.' });
+      return;
+    }
     const { client, configured } = getSupabaseServer();
     if (!configured || !client) {
       res.json({ ok: false, configured: false });
       return;
     }
+    const email = authCheck.ctx.email.toLowerCase();
     const body = (req.body ?? {}) as Record<string, unknown>;
     const id = String(body.id || `subj-${Date.now()}`).slice(0, 128);
     const name = String(body.name || '').trim().slice(0, 100);
@@ -1699,19 +1795,23 @@ async function startServer() {
       res.status(400).json({ ok: false, error: 'Subject name is required.' });
       return;
     }
-    const { data, error } = await client
-      .from('subjects')
-      .upsert(
-        {
-          id,
-          name,
-          color: String(body.color || '#2563EB').slice(0, 24),
-          code: String(body.code || '').slice(0, 24),
-        },
-        { onConflict: 'id' }
-      )
-      .select()
-      .maybeSingle();
+    const dateAdded = String(body.date_added || body.dateAdded || new Date().toISOString().slice(0, 10)).slice(0, 20);
+    const fullRow = {
+      id,
+      name,
+      color: String(body.color || '#2563EB').slice(0, 24),
+      code: String(body.code || '').slice(0, 24),
+      user_email: email,
+      date_added: dateAdded,
+    };
+    let { data, error } = await client.from('subjects').upsert(fullRow, { onConflict: 'id' }).select().maybeSingle();
+    if (error && isMissingColumnError(error)) {
+      ({ data, error } = await client
+        .from('subjects')
+        .upsert({ id, name, color: fullRow.color, code: fullRow.code }, { onConflict: 'id' })
+        .select()
+        .maybeSingle());
+    }
     if (error) {
       res.json({ ok: false, tableReady: !isMissingTableError(error), error: error.message });
       return;
@@ -1720,22 +1820,88 @@ async function startServer() {
   });
 
   app.delete('/api/supabase/subjects/:id', async (req, res) => {
+    const authCheck = await verifyCallerEntitlement(req);
+    if (!authCheck.ok || !authCheck.ctx.authenticated || !authCheck.ctx.email) {
+      res.status(401).json({ ok: false, error: 'Sign in required to delete subjects.' });
+      return;
+    }
+    const email = authCheck.ctx.email.toLowerCase();
+    const isAdmin = authCheck.ctx.isAdmin;
+    const id = String(req.params.id || '').slice(0, 128);
+    const subjectNameParam = typeof req.query.name === 'string' ? req.query.name.trim() : '';
+
+    // Always clean in-memory backup vault first so deleted items never return
+    let deletedLecturesCount = 0;
+    const vault = userCloudBackups.get(email);
+    if (vault) {
+      const targetSubj = vault.subjects.find((s) => String(s.id) === id);
+      const targetName = subjectNameParam || String(targetSubj?.name || '');
+      vault.subjects = vault.subjects.filter((s) => String(s.id) !== id);
+      const before = vault.lectures.length;
+      vault.lectures = vault.lectures.filter((l) => {
+        const sid = String(l.subject_id || l.subjectId || '');
+        const sname = String(l.subject || '');
+        return sid !== id && (!targetName || sname !== targetName);
+      });
+      deletedLecturesCount = Math.max(0, before - vault.lectures.length);
+      vault.updatedAt = new Date().toISOString();
+    }
+
     const { client, configured } = getSupabaseServer();
     if (!configured || !client) {
-      res.json({ ok: false, configured: false });
+      res.json({ ok: true, configured: false, deletedLecturesCount });
       return;
     }
-    const id = String(req.params.id || '').slice(0, 128);
-    const { error } = await client.from('subjects').delete().eq('id', id);
-    if (error) {
-      res.json({ ok: false, error: error.message });
-      return;
+
+    try {
+      const { data: existingSubj } = await client.from('subjects').select('*').eq('id', id).maybeSingle();
+      if (existingSubj && !isAdmin) {
+        const owner = String((existingSubj as Record<string, unknown>).user_email || '').toLowerCase();
+        if (owner && owner !== email) {
+          res.status(403).json({ ok: false, error: 'You can only delete your own subjects.' });
+          return;
+        }
+      }
+      const resolvedName = subjectNameParam || String((existingSubj as Record<string, unknown> | null)?.name || '');
+
+      // Cascade-delete lectures belonging to this subject for the user
+      let lecQ = client.from('lectures').select('id');
+      if (!isAdmin) lecQ = lecQ.eq('user_email', email);
+      lecQ = lecQ.eq('subject_id', id);
+      const { data: byId } = await lecQ;
+      const idsToDelete = new Set<string>((byId || []).map((r: { id: string }) => String(r.id)));
+      if (resolvedName) {
+        let nameQ = client.from('lectures').select('id').eq('subject', resolvedName);
+        if (!isAdmin) nameQ = nameQ.eq('user_email', email);
+        const { data: byName } = await nameQ;
+        for (const r of byName || []) idsToDelete.add(String((r as { id: string }).id));
+      }
+      if (idsToDelete.size > 0) {
+        const idArr = [...idsToDelete];
+        await client.from('lectures').delete().in('id', idArr);
+        deletedLecturesCount = Math.max(deletedLecturesCount, idArr.length);
+      }
+
+      const { error } = await client.from('subjects').delete().eq('id', id);
+      if (error) {
+        res.json({ ok: false, error: error.message });
+        return;
+      }
+      res.json({ ok: true, deletedLecturesCount });
+    } catch (err) {
+      res.json({ ok: false, error: getErrorMessage(err) });
     }
-    res.json({ ok: true });
   });
 
-  // 4. Lectures table sync (date, subject, title, summary, full_notes, notes, audio_link, video_link, photos_links, pasted_text, page_link)
+  // 4. Lectures table sync (per user & date, media links, pipeline JSON & complete notes PDF HTML)
   app.get('/api/supabase/lectures', async (req, res) => {
+    const authCheck = await verifyCallerEntitlement(req);
+    if (!authCheck.ok || !authCheck.ctx.authenticated || !authCheck.ctx.email) {
+      res.status(401).json({ ok: false, error: 'Sign in required to read cloud lectures.', rows: [] });
+      return;
+    }
+    const email = authCheck.ctx.email.toLowerCase();
+    const isAdmin = authCheck.ctx.isAdmin;
     const { client, configured } = getSupabaseServer();
     if (!configured || !client) {
       res.json({ ok: false, configured: false, rows: [] });
@@ -1746,6 +1912,9 @@ async function startServer() {
     const qText = typeof req.query.q === 'string' ? req.query.q.trim() : '';
 
     let queryBuilder = client.from('lectures').select('*');
+    if (!isAdmin) {
+      queryBuilder = queryBuilder.eq('user_email', email);
+    }
     if (id) {
       queryBuilder = queryBuilder.eq('id', id).limit(1);
     } else if (date) {
@@ -1761,7 +1930,7 @@ async function startServer() {
           .limit(100);
       }
     } else {
-      queryBuilder = queryBuilder.order('created_at', { ascending: false }).limit(200);
+      queryBuilder = queryBuilder.order('created_at', { ascending: false }).limit(500);
     }
 
     const { data, error } = await queryBuilder;
@@ -1773,6 +1942,12 @@ async function startServer() {
   });
 
   app.post('/api/supabase/lectures', async (req, res) => {
+    const authCheck = await verifyCallerEntitlement(req);
+    if (!authCheck.ok || !authCheck.ctx.authenticated || !authCheck.ctx.email) {
+      res.status(401).json({ ok: false, error: 'Sign in required to save lectures to cloud.' });
+      return;
+    }
+    const email = authCheck.ctx.email.toLowerCase();
     const { client, configured } = getSupabaseServer();
     if (!configured || !client) {
       res.json({ ok: false, configured: false });
@@ -1780,46 +1955,57 @@ async function startServer() {
     }
     const b = (req.body ?? {}) as Record<string, unknown>;
     const id = String(b.id || '').trim().slice(0, 128);
-    const date = String(b.date || '').trim().slice(0, 20);
+    const date = String(b.date || b.dateKey || '').trim().slice(0, 20);
     const title = String(b.title || 'Untitled Lecture').trim().slice(0, 240);
     if (!id || !date) {
       res.status(400).json({ ok: false, error: 'id and date (YYYY-MM-DD) are required.' });
       return;
     }
 
-    const { data, error } = await client
-      .from('lectures')
-      .upsert(
-        {
-          id,
-          date,
-          subject: String(b.subject || 'General Lecture').slice(0, 120),
-          subject_id: String(b.subject_id || '').slice(0, 120),
-          title,
-          summary: String(b.summary || ''),
-          full_notes: String(b.full_notes || ''),
-          notes: (b.notes && typeof b.notes === 'object' ? b.notes : {}) as Record<string, unknown>,
-          important_points: Array.isArray(b.important_points) ? b.important_points : [],
-          homework_suggestions: Array.isArray(b.homework_suggestions) ? b.homework_suggestions : [],
-          pasted_text: String(b.pasted_text || ''),
-          transcript: String(b.transcript || ''),
-          imported_transcript: String(b.imported_transcript || ''),
-          audio_link: String(b.audio_link || ''),
-          imported_audio_link: String(b.imported_audio_link || ''),
-          video_link: String(b.video_link || ''),
-          photos_links: Array.isArray(b.photos_links) ? b.photos_links : [],
-          page_link: String(b.page_link || `/?lecture=${encodeURIComponent(id)}&date=${encodeURIComponent(date)}`),
-          language_mode: String(b.language_mode || 'bilingual_ur'),
-          duration_sec: Number(b.duration_sec || 0),
-          video_start_offset_sec: Number(b.video_start_offset_sec || 0),
-          user_email: String(b.user_email || '').slice(0, 160),
-          updated_at: new Date().toISOString(),
-        },
-        { onConflict: 'id' }
-      )
-      .select()
-      .maybeSingle();
+    const notesObj =
+      b.notes && typeof b.notes === 'object'
+        ? (b.notes as Record<string, unknown>)
+        : {
+            bookmarks: Array.isArray(b.bookmarks) ? b.bookmarks : [],
+            pastedEntries: Array.isArray(b.pastedEntries) ? b.pastedEntries : [],
+            definitions: Array.isArray(b.definitions) ? b.definitions : [],
+            homework: Array.isArray(b.homework) ? b.homework : [],
+            summaryList: Array.isArray(b.summaryList) ? b.summaryList : [],
+          };
 
+    const fullRow = {
+      id,
+      date,
+      subject: String(b.subject || 'General Lecture').slice(0, 120),
+      subject_id: String(b.subject_id || b.subjectId || '').slice(0, 120),
+      title,
+      summary: Array.isArray(b.summary) ? b.summary.join('\n') : String(b.summary || ''),
+      full_notes: String(b.full_notes || b.cleanNotes || ''),
+      notes: notesObj,
+      important_points: Array.isArray(b.important_points) ? b.important_points : [],
+      homework_suggestions: Array.isArray(b.homework_suggestions) ? b.homework_suggestions : (Array.isArray(b.homework) ? b.homework : []),
+      pasted_text: String(b.pasted_text || ''),
+      transcript: String(b.transcript || ''),
+      imported_transcript: String(b.imported_transcript || ''),
+      audio_link: String(b.audio_link || ''),
+      imported_audio_link: String(b.imported_audio_link || ''),
+      video_link: String(b.video_link || ''),
+      photos_links: Array.isArray(b.photos_links) ? b.photos_links : [],
+      page_link: String(b.page_link || `/?lecture=${encodeURIComponent(id)}&date=${encodeURIComponent(date)}`),
+      language_mode: String(b.language_mode || 'bilingual_ur'),
+      duration_sec: Number(b.duration_sec || b.durationSec || 0),
+      video_start_offset_sec: Number(b.video_start_offset_sec || 0),
+      user_email: email,
+      pipeline_json: b.pipeline_json && typeof b.pipeline_json === 'object' ? b.pipeline_json : (b.pipeline && typeof b.pipeline === 'object' ? b.pipeline : {}),
+      pdf_html: String(b.pdf_html || b.completePdfHtml || '').slice(0, 400000),
+      updated_at: new Date().toISOString(),
+    };
+
+    let { data, error } = await client.from('lectures').upsert(fullRow, { onConflict: 'id' }).select().maybeSingle();
+    if (error && isMissingColumnError(error)) {
+      const { pipeline_json: _pj, pdf_html: _ph, ...legacyRow } = fullRow;
+      ({ data, error } = await client.from('lectures').upsert(legacyRow, { onConflict: 'id' }).select().maybeSingle());
+    }
     if (error) {
       res.json({ ok: false, tableReady: !isMissingTableError(error), error: error.message });
       return;
@@ -1828,21 +2014,47 @@ async function startServer() {
   });
 
   app.delete('/api/supabase/lectures/:id', async (req, res) => {
+    const authCheck = await verifyCallerEntitlement(req);
+    if (!authCheck.ok || !authCheck.ctx.authenticated || !authCheck.ctx.email) {
+      res.status(401).json({ ok: false, error: 'Sign in required to delete lectures.' });
+      return;
+    }
+    const email = authCheck.ctx.email.toLowerCase();
+    const isAdmin = authCheck.ctx.isAdmin;
+    const id = String(req.params.id || '').slice(0, 128);
+
+    const vault = userCloudBackups.get(email);
+    if (vault) {
+      vault.lectures = vault.lectures.filter((l) => String(l.id) !== id);
+      vault.updatedAt = new Date().toISOString();
+    }
+
     const { client, configured } = getSupabaseServer();
     if (!configured || !client) {
-      res.json({ ok: false, configured: false });
+      res.json({ ok: true, configured: false });
       return;
     }
-    const id = String(req.params.id || '').slice(0, 128);
-    const { error } = await client.from('lectures').delete().eq('id', id);
-    if (error) {
-      res.json({ ok: false, error: error.message });
-      return;
+    try {
+      if (!isAdmin) {
+        const { data: existing } = await client.from('lectures').select('user_email').eq('id', id).maybeSingle();
+        const owner = String((existing as Record<string, unknown> | null)?.user_email || '').toLowerCase();
+        if (owner && owner !== email) {
+          res.status(403).json({ ok: false, error: 'You can only delete your own lectures.' });
+          return;
+        }
+      }
+      const { error } = await client.from('lectures').delete().eq('id', id);
+      if (error) {
+        res.json({ ok: false, error: error.message });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      res.json({ ok: false, error: getErrorMessage(err) });
     }
-    res.json({ ok: true });
   });
 
-  // 4b. Authenticated Cloud Backup & Restore (Supabase + persistent server vault fallback)
+  // 4b. Authenticated Cloud Backup & Restore (Supabase primary + memory cache fallback)
   app.post('/api/supabase/backup', async (req, res) => {
     const authCheck = await verifyCallerEntitlement(req);
     if (!authCheck.ok || !authCheck.ctx.authenticated || !authCheck.ctx.email) {
@@ -1865,6 +2077,8 @@ async function startServer() {
           name,
           color: String(obj.color || '#2563EB').slice(0, 24),
           code: String(obj.code || '').slice(0, 24),
+          user_email: email,
+          date_added: String(obj.dateAdded || obj.date_added || new Date().toISOString().slice(0, 10)).slice(0, 20),
         };
       })
       .filter(Boolean) as Array<Record<string, unknown>>;
@@ -1873,19 +2087,26 @@ async function startServer() {
       .map((l) => {
         const obj = (l && typeof l === 'object' ? l : {}) as Record<string, unknown>;
         const id = String(obj.id || '').trim().slice(0, 128);
-        const date = String(obj.date || '').trim().slice(0, 20);
+        const date = String(obj.date || obj.dateKey || '').trim().slice(0, 20);
         if (!id || !date) return null;
+        const summaryStr = Array.isArray(obj.summary) ? obj.summary.join('\n') : String(obj.summary || '').slice(0, 4000);
         return {
           id,
           date,
+          dateKey: date,
           subject: String(obj.subject || 'General Lecture').slice(0, 120),
           subject_id: String(obj.subjectId || obj.subject_id || '').slice(0, 120),
           title: String(obj.title || 'Untitled Lecture').slice(0, 240),
-          summary: String(obj.summary || '').slice(0, 4000),
+          summary: summaryStr,
+          summaryArr: Array.isArray(obj.summary) ? obj.summary.slice(0, 30) : [],
           cleanNotes: String(obj.cleanNotes || obj.full_notes || '').slice(0, 30000),
           full_notes: String(obj.cleanNotes || obj.full_notes || '').slice(0, 30000),
+          definitions: Array.isArray(obj.definitions) ? obj.definitions.slice(0, 60) : [],
+          homework: Array.isArray(obj.homework) ? obj.homework.slice(0, 60) : [],
           pastedEntries: Array.isArray(obj.pastedEntries) ? obj.pastedEntries.slice(0, 120) : [],
           bookmarks: Array.isArray(obj.bookmarks) ? obj.bookmarks.slice(0, 120) : [],
+          pipeline: obj.pipeline && typeof obj.pipeline === 'object' ? obj.pipeline : {},
+          completePdfHtml: String(obj.completePdfHtml || obj.pdf_html || '').slice(0, 300000),
           durationSec: Number(obj.durationSec || obj.duration_sec || 0),
           createdAt: Number(obj.createdAt || Date.now()),
           user_email: email,
@@ -1896,7 +2117,6 @@ async function startServer() {
 
     const updatedAt = new Date().toISOString();
     userCloudBackups.set(email, { updatedAt, subjects: cleanSubjects, lectures: cleanLectures });
-    schedulePersistServerState();
 
     let supabaseSynced = false;
     let supabaseWarning = '';
@@ -1904,7 +2124,11 @@ async function startServer() {
     if (configured && client) {
       try {
         if (cleanSubjects.length) {
-          const { error: sErr } = await client.from('subjects').upsert(cleanSubjects, { onConflict: 'id' });
+          let { error: sErr } = await client.from('subjects').upsert(cleanSubjects, { onConflict: 'id' });
+          if (sErr && isMissingColumnError(sErr)) {
+            const legacySubj = cleanSubjects.map(({ user_email: _u, date_added: _d, ...rest }) => rest);
+            ({ error: sErr } = await client.from('subjects').upsert(legacySubj, { onConflict: 'id' }));
+          }
           if (sErr) supabaseWarning = sErr.message;
         }
         if (cleanLectures.length) {
@@ -1916,13 +2140,26 @@ async function startServer() {
             title: l.title,
             summary: l.summary,
             full_notes: l.full_notes,
-            notes: { bookmarks: l.bookmarks, pastedEntries: l.pastedEntries },
+            notes: {
+              bookmarks: l.bookmarks,
+              pastedEntries: l.pastedEntries,
+              definitions: l.definitions,
+              homework: l.homework,
+              summaryArr: l.summaryArr,
+            },
+            homework_suggestions: l.homework,
             duration_sec: l.durationSec,
             user_email: email,
             page_link: l.page_link,
+            pipeline_json: l.pipeline,
+            pdf_html: l.completePdfHtml,
             updated_at: updatedAt,
           }));
-          const { error: lErr } = await client.from('lectures').upsert(dbLectures, { onConflict: 'id' });
+          let { error: lErr } = await client.from('lectures').upsert(dbLectures, { onConflict: 'id' });
+          if (lErr && isMissingColumnError(lErr)) {
+            const legacyLecs = dbLectures.map(({ pipeline_json: _p, pdf_html: _h, ...rest }) => rest);
+            ({ error: lErr } = await client.from('lectures').upsert(legacyLecs, { onConflict: 'id' }));
+          }
           if (lErr && !supabaseWarning) supabaseWarning = lErr.message;
         }
         supabaseSynced = !supabaseWarning;
@@ -1937,7 +2174,7 @@ async function startServer() {
       syncedLectures: cleanLectures.length,
       updatedAt,
       supabaseSynced,
-      destination: supabaseSynced ? 'Supabase Cloud' : 'Server Backup Vault',
+      destination: supabaseSynced ? 'Supabase Cloud' : 'Temporary Cache (Check Supabase)',
       warning: supabaseSynced ? undefined : (supabaseWarning || undefined),
     });
   });
@@ -1952,44 +2189,77 @@ async function startServer() {
     const { client, configured } = getSupabaseServer();
     if (configured && client) {
       try {
-        const [{ data: sRows, error: sErr }, { data: lRows, error: lErr }] = await Promise.all([
-          client.from('subjects').select('*').order('created_at', { ascending: true }).limit(120),
-          client.from('lectures').select('*').eq('user_email', email).order('created_at', { ascending: false }).limit(500),
-        ]);
-        if (!sErr && !lErr && ((sRows && sRows.length) || (lRows && lRows.length))) {
+        let sRes = await client
+          .from('subjects')
+          .select('*')
+          .or(`user_email.eq.${email},user_email.eq.,user_email.is.null`)
+          .order('created_at', { ascending: true })
+          .limit(120);
+        if (sRes.error && isMissingColumnError(sRes.error)) {
+          sRes = await client.from('subjects').select('*').order('created_at', { ascending: true }).limit(120);
+        }
+        const lRes = await client
+          .from('lectures')
+          .select('*')
+          .eq('user_email', email)
+          .order('created_at', { ascending: false })
+          .limit(500);
+        if (!sRes.error && !lRes.error) {
+          const sRows = sRes.data || [];
+          const lRows = lRes.data || [];
           res.json({
             ok: true,
             source: 'Supabase Cloud',
-            subjects: sRows || [],
-            lectures: (lRows || []).map((r: Record<string, unknown>) => ({
-              id: r.id,
-              date: r.date,
-              subject: r.subject || 'General Lecture',
-              subjectId: r.subject_id || 'subj-general',
-              title: r.title || 'Untitled Lecture',
-              summary: r.summary || '',
-              cleanNotes: r.full_notes || '',
-              bookmarks: ((r.notes as Record<string, unknown>)?.bookmarks) || [],
-              pastedEntries: ((r.notes as Record<string, unknown>)?.pastedEntries) || [],
-              durationSec: Number(r.duration_sec || 0),
-              createdAt: r.updated_at ? Date.parse(String(r.updated_at)) || Date.now() : Date.now(),
+            subjects: sRows.map((s: Record<string, unknown>) => ({
+              id: s.id,
+              name: s.name,
+              color: s.color || '#2563EB',
+              code: s.code || '',
+              dateAdded: s.date_added || (s.created_at ? String(s.created_at).slice(0, 10) : ''),
             })),
+            lectures: lRows.map((r: Record<string, unknown>) => {
+              const nObj = (r.notes && typeof r.notes === 'object' ? r.notes : {}) as Record<string, unknown>;
+              const sumStr = String(r.summary || '');
+              const sumArr = Array.isArray(nObj.summaryArr)
+                ? nObj.summaryArr
+                : sumStr
+                  ? sumStr.split('\n').map((x) => x.trim()).filter(Boolean)
+                  : [];
+              return {
+                id: r.id,
+                date: r.date,
+                dateKey: r.date,
+                subject: r.subject || 'General Lecture',
+                subjectId: r.subject_id || 'subj-general',
+                title: r.title || 'Untitled Lecture',
+                summary: sumArr,
+                cleanNotes: r.full_notes || '',
+                definitions: Array.isArray(nObj.definitions) ? nObj.definitions : [],
+                homework: Array.isArray(nObj.homework) ? nObj.homework : (Array.isArray(r.homework_suggestions) ? r.homework_suggestions : []),
+                bookmarks: Array.isArray(nObj.bookmarks) ? nObj.bookmarks : [],
+                pastedEntries: Array.isArray(nObj.pastedEntries) ? nObj.pastedEntries : [],
+                pipeline: r.pipeline_json && typeof r.pipeline_json === 'object' ? r.pipeline_json : null,
+                completePdfHtml: String(r.pdf_html || ''),
+                durationSec: Number(r.duration_sec || 0),
+                createdAt: r.updated_at ? Date.parse(String(r.updated_at)) || Date.now() : Date.now(),
+              };
+            }),
           });
           return;
         }
       } catch {
-        // fallback cleanly to persistent server vault
+        // fallback cleanly to memory cache
       }
     }
 
     const vault = userCloudBackups.get(email);
     if (!vault) {
-      res.json({ ok: true, source: 'Server Backup Vault', subjects: [], lectures: [], empty: true });
+      res.json({ ok: true, source: 'Server Cache', subjects: [], lectures: [], empty: true });
       return;
     }
     res.json({
       ok: true,
-      source: 'Server Backup Vault',
+      source: 'Server Cache',
       updatedAt: vault.updatedAt,
       subjects: vault.subjects,
       lectures: vault.lectures,

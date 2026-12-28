@@ -1,8 +1,5 @@
 import { Capacitor } from '@capacitor/core';
 
-export const DEFAULT_NATIVE_BACKEND_URL =
-  'https://ais-pre-ip6sny22sxpow6qa3ydier-413341445801.asia-northeast1.run.app';
-
 const STORAGE_KEY = 'qalam_api_base_url';
 
 export function isNativeCapacitor(): boolean {
@@ -26,7 +23,7 @@ export function getNativeBackendUrl(): string {
   if (envUrl && /^https?:\/\//i.test(envUrl)) {
     return envUrl;
   }
-  return DEFAULT_NATIVE_BACKEND_URL;
+  return '';
 }
 
 export function setNativeBackendUrl(url: string): void {
@@ -44,18 +41,20 @@ export function setNativeBackendUrl(url: string): void {
 
 export function resolveApiUrl(urlOrPath: string): string {
   if (!urlOrPath.startsWith('/api/')) return urlOrPath;
-  if (!isNativeCapacitor()) return urlOrPath;
-  return `${getNativeBackendUrl()}${urlOrPath}`;
+  const base = getNativeBackendUrl();
+  if (base) return `${base}${urlOrPath}`;
+  return urlOrPath;
 }
 
 export function getShareOrigin(): string {
-  if (isNativeCapacitor()) {
-    return getNativeBackendUrl();
+  const base = getNativeBackendUrl();
+  if (isNativeCapacitor() && base) {
+    return base;
   }
   if (typeof window !== 'undefined' && window.location?.origin) {
     return window.location.origin;
   }
-  return DEFAULT_NATIVE_BACKEND_URL;
+  return base;
 }
 
 export async function copyTextSafe(text: string): Promise<boolean> {
@@ -89,10 +88,11 @@ export function installNativeApiFetchInterceptor(): void {
   if (interceptorInstalled || typeof window === 'undefined') return;
   interceptorInstalled = true;
 
-  if (!isNativeCapacitor()) return;
-
+  // Apply on both Capacitor and non-Capacitor web builds (e.g., Netlify) whenever a backend URL is configured
   const originalFetch = window.fetch.bind(window);
   window.fetch = (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const base = getNativeBackendUrl();
+    if (!base) return originalFetch(input, init);
     if (typeof input === 'string' && input.startsWith('/api/')) {
       return originalFetch(resolveApiUrl(input), init);
     }

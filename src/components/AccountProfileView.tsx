@@ -13,7 +13,6 @@ import {
   User as UserIcon,
 } from 'lucide-react';
 import {
-  DEFAULT_NATIVE_BACKEND_URL,
   getNativeBackendUrl,
   isNativeCapacitor,
   setNativeBackendUrl,
@@ -830,7 +829,7 @@ export const AccountProfileView: React.FC<AccountProfileViewProps> = ({
               type="url"
               value={serverUrlInput}
               onChange={(e) => setServerUrlInput(e.target.value)}
-              placeholder={DEFAULT_NATIVE_BACKEND_URL}
+              placeholder="https://your-backend.example.com"
               className="flex-1 min-h-[42px] px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs sm:text-sm text-slate-900 dark:text-slate-100"
             />
             <button

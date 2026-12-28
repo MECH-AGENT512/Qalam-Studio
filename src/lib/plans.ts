@@ -37,7 +37,7 @@ export const PLANS: PlanDefinition[] = [
   {
     id: 'free',
     name: 'Free Plan',
-    tagline: 'Unlimited offline recording, 12 offline tools & 5 starter AI lectures/mo',
+    tagline: 'Unlimited offline recording, 3 starter AI tools & 5 AI lectures/mo',
     usdMonthly: 0,
     pkrMonthly: 0,
     inrMonthly: 0,
@@ -54,9 +54,9 @@ export const PLANS: PlanDefinition[] = [
     includedTools: ['doc-summarizer', 'translator', 'flashcards'],
     highlights: [
       'Unlimited offline lecture recording & 2-year local storage',
-      '24-hour calendar cycle & all 12 offline study tools',
+      '24-hour calendar cycle & 3 starter tools (Summarizer, Translator, Flashcards)',
       '5 cloud AI lecture analyses per month',
-      'Zero cost — no card needed',
+      'Upgrade anytime for OCR, PDF Solver, Diagrams, Research & 3D Studio',
     ],
   },
   {

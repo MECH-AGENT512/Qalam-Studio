@@ -11,6 +11,7 @@
 <meta property="og:title" content="Qalam Studio — Offline Lecture Recorder & Study Workbench">
 <meta property="og:description" content="Record classroom lectures offline even when screen dims or you switch tabs. Includes 12 working offline study tools, calendar library, and transparent pricing.">
 <meta property="og:type" content="website">
+<meta name="qalam-api-base" content="%VITE_API_BASE_URL%">
 <title>Qalam Studio — Offline Lecture Recorder &amp; Study Workbench</title>
 <style>
 :root{
@@ -543,6 +544,40 @@ html.dark .pill-rose{background:#3B1620;color:#FDA4AF}
   width:100%;max-height:190px;object-fit:contain;border-radius:12px;
   border:1px solid var(--border);background:var(--surface-2);
 }
+.lec-item-wrap{display:flex;align-items:center;gap:6px}
+.lec-item-wrap .list-row{flex:1;min-width:0}
+.del-btn{
+  width:38px;height:38px;border-radius:11px;display:inline-flex;align-items:center;justify-content:center;
+  color:var(--danger);background:transparent;border:1px solid transparent;flex-shrink:0;
+  transition:background-color .15s,border-color .15s;
+}
+.del-btn:hover{background:var(--danger-soft);border-color:color-mix(in srgb,var(--danger) 30%,transparent)}
+.del-btn svg{width:17px;height:17px}
+.cal-empty{
+  padding:22px 16px;text-align:center;border:1.5px dashed var(--border);
+  border-radius:16px;background:var(--surface-2);display:flex;flex-direction:column;align-items:center;gap:10px;
+}
+.cal-subj-chip{
+  display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border-radius:999px;
+  background:var(--surface-2);border:1px solid var(--border);font-size:12px;font-weight:600;
+}
+.cal-subj-dot{width:8px;height:8px;border-radius:50%;flex-shrink:0}
+.pipe-progress{width:100%;height:8px;border-radius:999px;background:var(--surface-2);overflow:hidden;border:1px solid var(--border)}
+.pipe-bar{height:100%;background:linear-gradient(90deg,var(--accent),#10B981);transition:width .25s ease}
+.pipe-list{display:flex;flex-direction:column;gap:7px}
+.pipe-row{
+  display:flex;align-items:center;gap:10px;padding:9px 11px;border-radius:12px;
+  background:var(--surface-2);border:1px solid var(--border);
+}
+.pipe-row.working{border-color:var(--accent);background:var(--accent-soft)}
+.pipe-row.done{border-color:color-mix(in srgb,var(--ok) 35%,var(--border))}
+.pipe-row.failed{border-color:color-mix(in srgb,var(--danger) 40%,var(--border));background:var(--danger-soft)}
+.pipe-row.locked{opacity:.78}
+@keyframes qSpin{to{transform:rotate(360deg)}}
+.pipe-spin{
+  width:15px;height:15px;border-radius:50%;border:2px solid rgba(37,99,235,.25);
+  border-top-color:var(--accent);animation:qSpin .7s linear infinite;flex-shrink:0;
+}
 
 /* Print / PDF */
 @media print{
@@ -632,6 +667,8 @@ const ICON = {
   calc: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect width="16" height="20" x="4" y="2" rx="2"/><line x1="8" x2="16" y1="6" y2="6"/><line x1="8" x2="8" y1="12" y2="12"/><line x1="12" x2="12" y1="12" y2="12"/><line x1="16" x2="16" y1="12" y2="12"/><line x1="8" x2="8" y1="16" y2="16"/><line x1="12" x2="16" y1="16" y2="16"/></svg>',
   pdf: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M12 18v-6M9 15l3 3 3-3"/></svg>',
   flow: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="3" width="6" height="6" rx="1"/><rect x="15" y="15" width="6" height="6" rx="1"/><path d="M6 9v6a3 3 0 0 0 3 3h6"/></svg>',
+  trash: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><line x1="10" y1="11" x2="10" y2="17"/><line x1="14" y1="11" x2="14" y2="17"/></svg>',
+  refresh: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>',
 };
 
 // =========================================================================
@@ -702,21 +739,22 @@ function downloadBlob(blob, filename){
   setTimeout(() => URL.revokeObjectURL(url), 1500);
 }
 function getApiBase(){
-  const saved = (localStorage.getItem('qalam_server_url') || '').trim().replace(/\/+$/,'');
-  if (saved && /^https?:\/\//i.test(saved)) return saved;
-  if (location.protocol === 'http:' || location.protocol === 'https:') {
-    if (location.hostname === 'localhost' && location.port === '') {
-      return 'https://ais-pre-ip6sny22sxpow6qa3ydier-413341445801.asia-northeast1.run.app';
-    }
-    return '';
-  }
-  return 'https://ais-pre-ip6sny22sxpow6qa3ydier-413341445801.asia-northeast1.run.app';
+  try {
+    const saved = (localStorage.getItem('qalam_server_url') || localStorage.getItem('qalam_api_base_url') || '').trim().replace(/\/+$/,'');
+    if (saved && /^https?:\/\//i.test(saved)) return saved;
+  } catch {}
+  try {
+    const meta = document.querySelector('meta[name="qalam-api-base"]');
+    const metaVal = (meta && meta.getAttribute('content') || '').trim().replace(/\/+$/,'');
+    if (metaVal && !/^%/.test(metaVal) && /^https?:\/\//i.test(metaVal)) return metaVal;
+  } catch {}
+  return '';
 }
 async function apiRequest(path, opts = {}){
   if (!navigator.onLine) return { ok: false, offline: true, error: 'You are offline.' };
   const base = getApiBase();
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), opts.timeoutMs || 25000);
+  const timer = setTimeout(() => ctrl.abort(), opts.timeoutMs || 28000);
   const headers = { ...(opts.headers || {}) };
   if (opts.body !== undefined) headers['Content-Type'] = 'application/json';
   if (state.auth && state.auth.token) headers['Authorization'] = `Bearer ${state.auth.token}`;
@@ -727,13 +765,20 @@ async function apiRequest(path, opts = {}){
       body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
       signal: ctrl.signal,
     });
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
     const text = await res.text();
+    const looksLikeHtml = ct.includes('text/html') || /^\s*(<!doctype|<html|<head|<body)/i.test(text);
+    if (looksLikeHtml) {
+      return { ok: false, status: res.status || 502, error: 'Server is not responding, please try again.' };
+    }
     let json = {};
-    try { json = JSON.parse(text); } catch { json = { error: text.slice(0,180) || 'Invalid server response' }; }
-    if (!res.ok) return { ok: false, status: res.status, data: json, error: json.error || `HTTP ${res.status}` };
+    try { json = text ? JSON.parse(text) : {}; } catch {
+      return { ok: false, status: res.status || 502, error: 'Server is not responding, please try again.' };
+    }
+    if (!res.ok) return { ok: false, status: res.status, data: json, error: json.error || `Request failed (${res.status}).` };
     return { ok: true, data: json };
   } catch (err) {
-    return { ok: false, error: err && err.name === 'AbortError' ? 'Server timed out' : 'Server unreachable' };
+    return { ok: false, error: err && err.name === 'AbortError' ? 'Server timed out, please try again.' : 'Server is not responding, please try again.' };
   } finally {
     clearTimeout(timer);
   }
@@ -1128,24 +1173,24 @@ const FREE_CLOUD_TOOLS = ['doc-summarizer', 'translator', 'flashcards'];
 // Internal unit-cost model (displayed ONLY inside verified Admin Console)
 const PLANS = [
   {
-    id:'free', name:'Free', usd:0, pkr:0, lectures:5, estApiUsd:0.05, tools:4, cloudTools:'4 starter offline + 3 cloud',
+    id:'free', name:'Free', usd:0, pkr:0, lectures:5, estApiUsd:0.05, tools:3, cloudTools:'3 starter AI tools (Summarizer, Translator, Flashcards)',
     modelTier:'Gemini 3.5 Flash Lite',
-    features:['Unlimited offline recording & 2-year local storage','24-hour calendar cycle & all 12 offline tools','5 cloud AI lecture notes / month','Zero cost, no card needed']
+    features:['Unlimited offline recording & 2-year local storage','24-hour calendar cycle & 3 starter study tools','5 cloud AI lecture notes / month','Automatic lecture pipeline for Free tools']
   },
   {
-    id:'student', name:'Student', usd:1.5, pkr:390, lectures:35, estApiUsd:0.40, tools:8, cloudTools:'All 12 offline + 8 cloud AI',
+    id:'student', name:'Student', usd:1.5, pkr:390, lectures:35, estApiUsd:0.40, tools:8, cloudTools:'8/12 AI tools unlocked',
     modelTier:'Gemini Helium + 3.5 Transcribe',
-    features:['35 cloud AI lecture notes & quizzes / month','Board OCR & Assignment PDF export','Natural TTS Voice Brief & Code Architect','Ideal for daily university courses']
+    features:['35 cloud AI lecture notes & quizzes / month','Board OCR & Assignment Solver to PDF','Natural TTS Voice Brief, Code & Slide Builder','Automatic pipeline runs all 8 Student tools']
   },
   {
-    id:'research', name:'Research', usd:3.5, pkr:890, lectures:90, estApiUsd:1.15, tools:10, cloudTools:'All 12 offline + 10 cloud AI',
+    id:'research', name:'Research', usd:3.5, pkr:890, lectures:90, estApiUsd:1.15, tools:10, cloudTools:'10/12 AI tools unlocked',
     modelTier:'Gemini 4 Hydrogen + Web Search',
-    features:['90 cloud AI lectures / month with citations','Diagram studio & daily subject digest','Priority transcription & long audio sync','Built for thesis & deep literature review']
+    features:['90 cloud AI lectures / month with citations','Diagram Generator & Research Brief broadsheet','Priority transcription & long audio sync','Automatic pipeline runs all 10 Research tools']
   },
   {
-    id:'pro', name:'Pro Qalam', usd:6.5, pkr:1690, lectures:250, estApiUsd:2.60, tools:12, cloudTools:'All 12 offline + all 12 cloud AI',
+    id:'pro', name:'Pro Qalam', usd:6.5, pkr:1690, lectures:250, estApiUsd:2.60, tools:12, cloudTools:'All 12/12 AI tools unlocked',
     modelTier:'Full Gemini Suite + High Thinking',
-    features:['250 cloud AI lectures / month','All 12 cloud tools including Drafter & 3D Studio','Priority queue & instant linked tools','Best for heavy daily & studio workflows']
+    features:['250 cloud AI lectures / month','All 12 tools including 3D Studio & Executive Drafter','Priority queue & instant linked tools','Automatic pipeline runs all 12 tools + full PDF']
   },
 ];
 
@@ -1747,9 +1792,13 @@ async function stopAndSaveRecording(){
     cleanupRecorderResources();
     await loadAllData();
     state.selectedLectureId = saved.id;
+    state.selectedDate = saved.dateKey || todayKey();
     state.tab = 'library';
-    toast(`Saved offline (${fmtBytes(saved.audioBytes)})`);
+    toast(`Saved offline (${fmtBytes(saved.audioBytes)}) — starting auto pipeline...`);
     render();
+    // Auto-sync to Supabase (if signed in) & auto-start lecture pipeline in background
+    syncLectureToCloudSilent(saved);
+    setTimeout(() => { runLecturePipeline(saved.id, { auto: true }); }, 300);
   };
 
   if (rec.mediaRec && rec.mediaRec.state !== 'inactive') {
@@ -1790,9 +1839,12 @@ async function saveDraftWithoutAudio(){
   state.draftImportFile = null; state.draftImportMeta = null;
   await loadAllData();
   state.selectedLectureId = saved.id;
+  state.selectedDate = saved.dateKey || todayKey();
   state.tab = 'library';
-  toast('Notes saved offline');
+  toast('Notes saved — starting auto pipeline...');
   render();
+  syncLectureToCloudSilent(saved);
+  setTimeout(() => { runLecturePipeline(saved.id, { auto: true }); }, 300);
 }
 
 // Keep AudioContext & WakeLock healthy when returning from screen-off / app switch
@@ -2106,14 +2158,18 @@ function renderRecord(){
 function lectureRowHtml(l){
   const subj = state.subjects.find((s) => s.id === l.subjectId) || { name: l.subject || 'General', color:'#2563EB' };
   const initial = (subj.name || 'L').slice(0,2).toUpperCase();
-  return `<button type="button" class="list-row" onclick="openLecture('${esc(l.id)}')">
-    <div class="list-icon" style="color:${esc(subj.color)};background:color-mix(in srgb,${esc(subj.color)} 12%,transparent)">${esc(initial)}</div>
-    <div class="list-body">
-      <div class="list-title">${esc(l.title)}</div>
-      <div class="meta num">${esc(subj.name)} · ${esc(l.dateKey || '')} · ${fmtShort(l.durationSec)}${l.audioBytes ? ' · '+fmtBytes(l.audioBytes) : ''}</div>
-    </div>
-    ${ICON.chev}
-  </button>`;
+  const hasPdf = Boolean(l.completePdfHtml);
+  return `<div class="lec-item-wrap">
+    <button type="button" class="list-row" onclick="openLecture('${esc(l.id)}')">
+      <div class="list-icon" style="color:${esc(subj.color)};background:color-mix(in srgb,${esc(subj.color)} 12%,transparent)">${esc(initial)}</div>
+      <div class="list-body">
+        <div class="list-title">${esc(l.title)}</div>
+        <div class="meta num">${esc(subj.name)} · ${esc(l.dateKey || l.date || '')} · ${fmtShort(l.durationSec)}${l.audioBytes ? ' · '+fmtBytes(l.audioBytes) : ''}${hasPdf ? ' · PDF Ready' : ''}</div>
+      </div>
+      ${ICON.chev}
+    </button>
+    <button type="button" class="del-btn" title="Delete lecture" aria-label="Delete lecture" onclick="deleteLecture('${esc(l.id)}')">${ICON.trash}</button>
+  </div>`;
 }
 
 // =========================================================================
@@ -2141,12 +2197,18 @@ function renderLibrary(){
     }));
     body = `<div class="stack">${groups.map(({subj, items}) => `
       <section class="card stack">
-        <div class="between">
-          <div>
-            <h3 class="h2">${esc(subj.name)}</h3>
-            <div class="meta num">${items.length} lecture${items.length===1?'':'s'} · ${fmtShort(items.reduce((a,b)=>a+(b.durationSec||0),0))} total</div>
+        <div class="between" style="gap:8px;flex-wrap:wrap">
+          <div style="min-width:0">
+            <div class="row" style="gap:8px">
+              <span class="cal-subj-dot" style="width:10px;height:10px;background:${esc(subj.color || '#2563EB')}"></span>
+              <h3 class="h2">${esc(subj.name)}</h3>
+            </div>
+            <div class="meta num">${items.length} lecture${items.length===1?'':'s'} · ${fmtShort(items.reduce((a,b)=>a+(b.durationSec||0),0))} total${subj.dateAdded ? ' · Added '+esc(subj.dateAdded) : ''}</div>
           </div>
-          <button type="button" class="btn btn-sm btn-secondary" onclick="state.draftSubjectId='${esc(subj.id)}';goTab('record')">+ Record</button>
+          <div class="row" style="gap:6px">
+            <button type="button" class="btn btn-sm btn-secondary" onclick="state.draftSubjectId='${esc(subj.id)}';goTab('record')">+ Record</button>
+            <button type="button" class="del-btn" title="Delete subject" aria-label="Delete subject" onclick="deleteSubject('${esc(subj.id)}')">${ICON.trash}</button>
+          </div>
         </div>
         ${items.length ? `<div class="list">${items.map(lectureRowHtml).join('')}</div>` : '<p class="meta">No lectures in this subject yet.</p>'}
       </section>`).join('')}
@@ -2158,16 +2220,19 @@ function renderLibrary(){
     const startDay = first.getDay();
     const daysInMonth = new Date(y, m + 1, 0).getDate();
     const monthLabel = first.toLocaleDateString(undefined,{month:'long',year:'numeric'});
-    const hasMap = new Set(state.lectures.map((l) => l.dateKey));
+    const hasMap = new Set(state.lectures.map((l) => l.dateKey || l.date));
+    state.subjects.forEach((s) => { if (s.dateAdded) hasMap.add(s.dateAdded); });
     const tk = todayKey();
     let cells = ['S','M','T','W','T','F','S'].map((d) => `<div class="cal-dow">${d}</div>`).join('');
     for (let i=0;i<startDay;i++) cells += '<div></div>';
     for (let d=1;d<=daysInMonth;d++) {
       const dk = `${y}-${pad(m+1)}-${pad(d)}`;
       const cls = ['cal-day', dk===tk?'today':'', dk===state.selectedDate?'selected':'', hasMap.has(dk)?'has-data':''].join(' ');
-      cells += `<button type="button" class="${cls}" onclick="state.selectedDate='${dk}';render()">${d}</button>`;
+      cells += `<button type="button" class="${cls}" onclick="selectCalendarDate('${dk}')">${d}</button>`;
     }
-    const dayLecs = filtered.filter((l) => l.dateKey === state.selectedDate);
+    const dayLecs = filtered.filter((l) => (l.dateKey || l.date) === state.selectedDate);
+    const daySubjIds = new Set(dayLecs.map((l) => l.subjectId));
+    const daySubjs = state.subjects.filter((s) => s.dateAdded === state.selectedDate || daySubjIds.has(s.id));
     body = `<div class="grid-2">
       <section class="card">
         <div class="between">
@@ -2183,12 +2248,28 @@ function renderLibrary(){
         </div>
       </section>
       <section class="card stack">
-        <div>
-          <h3 class="h2">${esc(fmtDateHuman(state.selectedDate))}</h3>
-          <div class="meta num">${dayLecs.length} lecture${dayLecs.length===1?'':'s'} saved on this date</div>
+        <div class="between" style="gap:8px;flex-wrap:wrap">
+          <div>
+            <h3 class="h2">${esc(fmtDateHuman(state.selectedDate))}</h3>
+            <div class="meta num">${dayLecs.length} lecture${dayLecs.length===1?'':'s'} · ${daySubjs.length} subject${daySubjs.length===1?'':'s'}${state.calLoading ? ' · Loading cloud...' : ''}</div>
+          </div>
+          ${state.auth.token ? `<button type="button" class="icon-btn" title="Refresh date from cloud" onclick="selectCalendarDate('${state.selectedDate}', true)">${ICON.refresh}</button>` : ''}
         </div>
-        ${dayLecs.length ? `<div class="list">${dayLecs.map(lectureRowHtml).join('')}</div>` : '<p class="muted">No lectures recorded on this date. Select a marked day or record a new lecture.</p>'}
-        <button type="button" class="btn btn-primary btn-sm" style="align-self:flex-start" onclick="state.draftDate='${state.selectedDate}';goTab('record')">+ Record for ${esc(state.selectedDate)}</button>
+        ${daySubjs.length ? `<div class="row-wrap">${daySubjs.map((s) => `<span class="cal-subj-chip"><span class="cal-subj-dot" style="background:${esc(s.color || '#2563EB')}"></span>${esc(s.name)}</span>`).join('')}</div>` : ''}
+        ${dayLecs.length
+          ? `<div class="list">${dayLecs.map(lectureRowHtml).join('')}</div>
+             <div class="row-wrap">
+               <button type="button" class="btn btn-primary btn-sm" onclick="state.draftDate='${state.selectedDate}';goTab('record')">+ Record for ${esc(state.selectedDate)}</button>
+               <button type="button" class="btn btn-secondary btn-sm" onclick="openAddSubjectModal('${state.selectedDate}')">+ Add Subject</button>
+             </div>`
+          : `<div class="cal-empty">
+               <div class="h2" style="font-size:15px">No lectures saved on ${esc(fmtDateHuman(state.selectedDate))}</div>
+               <p class="meta">Add a subject or record notes for this date — everything saves permanently under this calendar day.</p>
+               <div class="row-wrap" style="justify-content:center">
+                 <button type="button" class="btn btn-primary btn-sm" onclick="state.draftDate='${state.selectedDate}';goTab('record')">+ Record / Add Notes</button>
+                 <button type="button" class="btn btn-secondary btn-sm" onclick="openAddSubjectModal('${state.selectedDate}')">+ Add Subject</button>
+               </div>
+             </div>`}
       </section>
     </div>`;
   } else if (state.libraryMode === 'tasks') {
@@ -2204,7 +2285,7 @@ function renderLibrary(){
             <div class="list-title" style="${t.done?'text-decoration:line-through;color:var(--text-3)':''}">${esc(t.title)}</div>
             <div class="meta">${esc(t.subject || 'Personal')} · ${esc(t.dateKey || '')}</div>
           </div>
-          <button type="button" class="btn btn-sm btn-ghost" onclick="deleteTask('${esc(t.id)}')">Del</button>
+          <button type="button" class="del-btn" aria-label="Delete task" onclick="deleteTask('${esc(t.id)}')">${ICON.trash}</button>
         </div>`).join('')}</div>` : '<p class="muted">No tasks yet. Homework detected from your lectures can be added with one tap.</p>'}
     </section>`;
   } else {
@@ -2217,13 +2298,13 @@ function renderLibrary(){
     <div class="between" style="flex-wrap:wrap">
       <div>
         <h1 class="h1">Library &amp; Calendar</h1>
-        <p class="meta num">${state.lectures.length} lectures · ${state.subjects.length} subjects · Saved offline in device DB</p>
+        <p class="meta num">${state.lectures.length} lectures · ${state.subjects.length} subjects · ${state.auth.user ? 'Saved offline & synced to cloud' : 'Saved offline on device'}</p>
       </div>
       <input type="search" placeholder="Search lectures, notes, dates..." value="${esc(state.search)}" oninput="state.search=this.value;renderLibraryOnly()" style="max-width:280px">
     </div>
     <div class="seg">
       <button type="button" class="${state.libraryMode==='subjects'?'active':''}" onclick="state.libraryMode='subjects';render()">Subjects</button>
-      <button type="button" class="${state.libraryMode==='calendar'?'active':''}" onclick="state.libraryMode='calendar';render()">Calendar</button>
+      <button type="button" class="${state.libraryMode==='calendar'?'active':''}" onclick="state.libraryMode='calendar';selectCalendarDate(state.selectedDate)">Calendar</button>
       <button type="button" class="${state.libraryMode==='all'?'active':''}" onclick="state.libraryMode='all';render()">All</button>
       <button type="button" class="${state.libraryMode==='tasks'?'active':''}" onclick="state.libraryMode='tasks';render()">Tasks (${state.tasks.filter(t=>!t.done).length})</button>
     </div>
@@ -2251,7 +2332,7 @@ function renderLectureDetail(){
       </div>
     </div>
 
-    <!-- Audio Players -->
+    <!-- Audio Players & Primary Actions -->
     <section class="card stack no-print" id="mediaBox">
       <div class="between">
         <h2 class="h2">Audio Recording</h2>
@@ -2260,15 +2341,18 @@ function renderLectureDetail(){
       <div id="primaryAudioMount">${l.hasAudio ? '<p class="meta">Loading offline audio...</p>' : '<p class="meta">No live audio track recorded for this lecture.</p>'}</div>
       <div id="importAudioMount"></div>
       <div class="row-wrap">
-        <button type="button" class="btn btn-sm btn-primary" onclick="enhanceLectureWithAI('${esc(l.id)}')">Enhance with Gemini AI</button>
+        <button type="button" class="btn btn-sm btn-primary" onclick="generateCompleteNotesPdf('${esc(l.id)}')">Generate Complete Notes PDF</button>
+        <button type="button" class="btn btn-sm btn-secondary" onclick="enhanceLectureWithAI('${esc(l.id)}')">Enhance with AI</button>
         <button type="button" class="btn btn-sm btn-secondary" onclick="copyLectureNotes('${esc(l.id)}')">Copy Notes</button>
         <button type="button" class="btn btn-sm btn-secondary" onclick="shareLecture('${esc(l.id)}')">Share / WhatsApp</button>
-        <button type="button" class="btn btn-sm btn-secondary" onclick="window.print()">Print / PDF</button>
         <button type="button" class="btn btn-sm btn-secondary" onclick="exportLectureMd('${esc(l.id)}')">Export .md</button>
         <button type="button" class="btn btn-sm btn-secondary" onclick="openMoveLectureModal('${esc(l.id)}')">Date / Subject</button>
         <button type="button" class="btn btn-sm btn-ghost" style="color:var(--danger)" onclick="deleteLecture('${esc(l.id)}')">Delete</button>
       </div>
     </section>
+
+    <!-- Automatic Lecture Pipeline (runs allowed plan tools automatically!) -->
+    ${renderPipelineCard(l)}
 
     <!-- Linked Plan Tools (auto-uses this saved lecture without copy-pasting!) -->
     ${renderLinkedToolsBar('lecture', l.id)}
@@ -2869,8 +2953,28 @@ function renderActiveTool(id){
 // =========================================================================
 // 4. PLANS, COUNTRY PAYMENT METHODS & BANK SETTLEMENT
 // =========================================================================
+function isPayoutPlaceholder(ps){
+  const b = String(ps?.bankName || '').toLowerCase();
+  const i = String(ps?.ibanOrAccount || '').toLowerCase();
+  return !b || !i || b.includes('configure bank') || b.includes('pending setup') || i.includes('pk00-xxxx');
+}
 function renderPayoutDetailsBox(){
   const ps = state.payoutSettings || DEFAULT_PAYOUT;
+  if (isPayoutPlaceholder(ps)) {
+    return `<div class="bank-card">
+      <div class="between" style="position:relative;z-index:1">
+        <div class="row" style="gap:8px">
+          <span style="width:32px;height:22px;border-radius:6px;background:linear-gradient(135deg,#FBBF24,#D97706);display:inline-block;box-shadow:inset 0 0 0 1px rgba(255,255,255,.35)"></span>
+          <strong style="font-size:13.5px;letter-spacing:-.01em">Direct Bank Transfer</strong>
+        </div>
+        <span class="pill-tag pill-white">Updating</span>
+      </div>
+      <div class="bank-row" style="flex-direction:column;align-items:flex-start;gap:4px">
+        <div style="font-size:13px;font-weight:600">Bank account details are currently being updated.</div>
+        <div style="font-size:12px;opacity:.8">Please try again shortly or reach out to support to complete your plan upgrade.</div>
+      </div>
+    </div>`;
+  }
   const rows = [
     ['Account Title', ps.accountTitle],
     ['Bank Name', ps.bankName],
@@ -3440,9 +3544,11 @@ window.discardInterrupted = async () => {
   render();
 };
 
-window.openAddSubjectModal = () => {
+window.openAddSubjectModal = (forDate = '') => {
+  const targetDate = forDate || (state.libraryMode === 'calendar' ? state.selectedDate : todayKey());
   showModal('Add Subject', `<form class="stack" onsubmit="createSubjectSubmit(event)">
     <div class="field"><label class="label">Subject Name</label><input id="newSubjName" required placeholder="e.g. Organic Chemistry"></div>
+    <div class="field"><label class="label">Date Added (Calendar)</label><input id="newSubjDate" type="date" value="${esc(targetDate)}"></div>
     <div class="field"><label class="label">Color</label>
       <select id="newSubjColor">
         <option value="#2563EB">Cobalt Blue</option>
@@ -3460,13 +3566,54 @@ window.createSubjectSubmit = async (e) => {
   e.preventDefault();
   const name = ($('#newSubjName')?.value || '').trim();
   if (!name) return;
-  const subj = { id: uid('subj'), name, color: $('#newSubjColor')?.value || '#2563EB' };
+  const dateAdded = $('#newSubjDate')?.value || state.selectedDate || todayKey();
+  const subj = { id: uid('subj'), name, color: $('#newSubjColor')?.value || '#2563EB', dateAdded };
   await dbPut('subjects', subj);
   await loadAllData();
   state.draftSubjectId = subj.id;
+  if (state.libraryMode === 'calendar') state.selectedDate = dateAdded;
   closeModal();
   toast(`Added ${name}`);
   render();
+  syncSubjectToCloudSilent(subj);
+};
+
+window.deleteSubject = (id) => {
+  const subj = state.subjects.find((s) => s.id === id);
+  if (!subj) return;
+  const affected = state.lectures.filter((l) => l.subjectId === id || l.subject === subj.name);
+  const count = affected.length;
+  showModal(`Delete "${subj.name}"?`, `
+    <p class="muted" style="margin-bottom:14px">
+      ${count > 0
+        ? `Warning: Deleting <strong>${esc(subj.name)}</strong> will also permanently delete <strong>${count} lecture${count===1?'':'s'}</strong> inside it from this device, cloud backup, and Supabase.`
+        : `This permanently deletes <strong>${esc(subj.name)}</strong> from this device, cloud backup, and Supabase.`}
+    </p>
+    <div class="row">
+      <button type="button" class="btn btn-secondary" style="flex:1" onclick="closeModal()">Cancel</button>
+      <button type="button" class="btn btn-danger" style="flex:1" onclick="confirmDeleteSubject('${esc(id)}')">Delete${count>0?` (${count+1})`:''}</button>
+    </div>
+  `);
+};
+window.confirmDeleteSubject = async (id) => {
+  const subj = state.subjects.find((s) => s.id === id);
+  const subjName = subj?.name || '';
+  const affected = state.lectures.filter((l) => l.subjectId === id || (subjName && l.subject === subjName));
+  for (const l of affected) {
+    await dbDeleteChunks(l.id);
+    await dbDel('media', `${l.id}-import`);
+    await dbDel('lectures', l.id);
+    if (state.selectedLectureId === l.id) state.selectedLectureId = null;
+  }
+  await dbDel('subjects', id);
+  await loadAllData();
+  closeModal();
+  toast(affected.length ? `Deleted ${subjName} & ${affected.length} lecture(s)` : `Deleted ${subjName}`);
+  render();
+  if (state.auth.token && navigator.onLine) {
+    const res = await apiRequest(`/api/supabase/subjects/${encodeURIComponent(id)}?name=${encodeURIComponent(subjName)}`, { method:'DELETE' });
+    if (!res.ok) toast('Deleted locally — cloud sync pending.', 3200);
+  }
 };
 
 window.addTaskSubmit = async (e) => {
@@ -3496,10 +3643,12 @@ window.reorganizeLecture = async (id) => {
   l.summary = st.summary;
   l.definitions = st.definitions;
   l.homework = st.homework;
+  if (l.pipeline?.completedAt) l.completePdfHtml = buildCompleteLecturePdfHtml(l);
   await dbPut('lectures', l);
   await loadAllData();
-  toast('Saved & organized offline');
+  toast('Saved & organized');
   render();
+  syncLectureToCloudSilent(l);
 };
 window.addHomeworkToTasks = async (id) => {
   const l = state.lectures.find((x) => x.id === id);
@@ -3552,9 +3701,11 @@ window.saveMoveLecture = async (e, id) => {
   closeModal();
   toast('Updated lecture');
   render();
+  syncLectureToCloudSilent(l);
 };
 window.deleteLecture = async (id) => {
-  showModal('Delete Lecture?', `<p class="muted" style="margin-bottom:14px">This permanently deletes the offline audio and notes from this device.</p>
+  const l = state.lectures.find((x) => x.id === id);
+  showModal('Delete Lecture?', `<p class="muted" style="margin-bottom:14px">This permanently deletes <strong>${esc(l?.title || 'this lecture')}</strong> (audio, notes, pipeline &amp; PDF) from this device, cloud backup, and Supabase.</p>
     <div class="row"><button type="button" class="btn btn-secondary" style="flex:1" onclick="closeModal()">Cancel</button>
     <button type="button" class="btn btn-danger" style="flex:1" onclick="confirmDeleteLecture('${esc(id)}')">Delete</button></div>`);
 };
@@ -3562,11 +3713,548 @@ window.confirmDeleteLecture = async (id) => {
   await dbDeleteChunks(id);
   await dbDel('media', `${id}-import`);
   await dbDel('lectures', id);
-  state.selectedLectureId = null;
+  if (state.selectedLectureId === id) state.selectedLectureId = null;
   await loadAllData();
   closeModal();
   toast('Lecture deleted');
   render();
+  if (state.auth.token && navigator.onLine) {
+    const res = await apiRequest(`/api/supabase/lectures/${encodeURIComponent(id)}`, { method:'DELETE' });
+    if (!res.ok) toast('Deleted locally — cloud sync pending.', 3200);
+  }
+};
+
+// =========================================================================
+// CLOUD PER-DATE & PER-USER SYNC + AUTOMATIC LECTURE PIPELINE & COMPLETE PDF
+// =========================================================================
+async function syncSubjectToCloudSilent(subj){
+  if (!state.auth.token || !navigator.onLine || !subj?.id) return;
+  try {
+    await apiRequest('/api/supabase/subjects', {
+      method: 'POST',
+      body: { id: subj.id, name: subj.name, color: subj.color || '#2563EB', code: subj.code || '', dateAdded: subj.dateAdded || todayKey() },
+    });
+  } catch {}
+}
+
+async function syncLectureToCloudSilent(l){
+  if (!state.auth.token || !navigator.onLine || !l?.id) return;
+  try {
+    const { audioBlob, videoBlob, photos, ...meta } = l;
+    await apiRequest('/api/supabase/lectures', {
+      method: 'POST',
+      body: {
+        id: meta.id,
+        date: meta.dateKey || meta.date || todayKey(),
+        subject: meta.subject || 'General Lecture',
+        subject_id: meta.subjectId || '',
+        title: meta.title || 'Untitled Lecture',
+        summary: Array.isArray(meta.summary) ? meta.summary.join('\n') : String(meta.summary || ''),
+        full_notes: meta.cleanNotes || '',
+        notes: {
+          bookmarks: meta.bookmarks || [],
+          pastedEntries: meta.pastedEntries || [],
+          definitions: meta.definitions || [],
+          homework: meta.homework || [],
+          summaryArr: Array.isArray(meta.summary) ? meta.summary : [],
+        },
+        homework_suggestions: meta.homework || [],
+        duration_sec: Number(meta.durationSec || 0),
+        pipeline_json: meta.pipeline || {},
+        pdf_html: meta.completePdfHtml || '',
+      },
+    });
+  } catch {}
+}
+
+window.selectCalendarDate = async (dk, forceNotify = false) => {
+  state.selectedDate = dk;
+  render();
+  if (!state.auth.token || !navigator.onLine) return;
+  state.calLoading = true;
+  renderLibraryOnly();
+  try {
+    const [lRes, sRes] = await Promise.all([
+      apiRequest(`/api/supabase/lectures?date=${encodeURIComponent(dk)}`),
+      apiRequest(`/api/supabase/subjects?date=${encodeURIComponent(dk)}`),
+    ]);
+    let merged = 0;
+    if (sRes.ok && Array.isArray(sRes.data?.rows)) {
+      for (const sr of sRes.data.rows) {
+        if (!sr || !sr.id) continue;
+        const ex = await dbGet('subjects', sr.id);
+        await dbPut('subjects', {
+          ...(ex || {}),
+          id: sr.id,
+          name: sr.name || ex?.name || 'Subject',
+          color: sr.color || ex?.color || '#2563EB',
+          dateAdded: sr.date_added || ex?.dateAdded || dk,
+        });
+        merged++;
+      }
+    }
+    if (lRes.ok && Array.isArray(lRes.data?.rows)) {
+      for (const r of lRes.data.rows) {
+        if (!r || !r.id) continue;
+        const ex = await dbGet('lectures', r.id);
+        const nObj = (r.notes && typeof r.notes === 'object') ? r.notes : {};
+        const sumStr = String(r.summary || '');
+        const sumArr = Array.isArray(nObj.summaryArr)
+          ? nObj.summaryArr
+          : (sumStr ? sumStr.split('\n').map((x) => x.trim()).filter(Boolean) : (ex?.summary || []));
+        await dbPut('lectures', {
+          ...(ex || {}),
+          id: r.id,
+          dateKey: r.date || dk,
+          date: r.date || dk,
+          subject: r.subject || ex?.subject || 'General Lecture',
+          subjectId: r.subject_id || ex?.subjectId || 'subj-general',
+          title: r.title || ex?.title || 'Untitled Lecture',
+          summary: sumArr,
+          cleanNotes: r.full_notes || ex?.cleanNotes || '',
+          definitions: Array.isArray(nObj.definitions) ? nObj.definitions : (ex?.definitions || []),
+          homework: Array.isArray(nObj.homework) ? nObj.homework : (Array.isArray(r.homework_suggestions) ? r.homework_suggestions : (ex?.homework || [])),
+          bookmarks: Array.isArray(nObj.bookmarks) ? nObj.bookmarks : (ex?.bookmarks || []),
+          pastedEntries: Array.isArray(nObj.pastedEntries) ? nObj.pastedEntries : (ex?.pastedEntries || []),
+          pipeline: (r.pipeline_json && typeof r.pipeline_json === 'object' && Object.keys(r.pipeline_json).length) ? r.pipeline_json : (ex?.pipeline || null),
+          completePdfHtml: r.pdf_html || ex?.completePdfHtml || '',
+          durationSec: Number(r.duration_sec || ex?.durationSec || 0),
+          createdAt: ex?.createdAt || (r.updated_at ? Date.parse(r.updated_at) || Date.now() : Date.now()),
+          status: ex?.status || 'saved_cloud',
+        });
+        merged++;
+      }
+    }
+    if (merged > 0) await loadAllData();
+    if (forceNotify) toast(merged > 0 ? `Synced ${merged} item(s) for ${dk}` : `No cloud records on ${dk}`);
+  } catch {}
+  state.calLoading = false;
+  if (state.tab === 'library' && state.libraryMode === 'calendar') render();
+};
+
+const PIPELINE_STAGES = [
+  { id:'summary',    toolId:'summarizer', serverToolId:'doc-summarizer',    label:'Smart Summarizer',      role:'Summary & key points' },
+  { id:'flashcards', toolId:'flashcards', serverToolId:'flashcards',        label:'Flashcards & Quiz',     role:'Active recall & MCQs' },
+  { id:'urdu',       toolId:'translator', serverToolId:'translator',        label:'Urdu ↔ English',        role:'Difficult words & meanings' },
+  { id:'assignment', toolId:'pdfsheet',   serverToolId:'assignment-pdf',    label:'Assignment Solver',     role:'Solved homework if mentioned' },
+  { id:'ocr',        toolId:'scanner',    serverToolId:'image-to-writing',  label:'Board OCR Scanner',     role:'Extracts text from photos' },
+  { id:'voice',      toolId:'tts',        serverToolId:'voice-brief',       label:'Voice Brief Script',    role:'Spoken recap script' },
+  { id:'code',       toolId:'code',       serverToolId:'code-architect',    label:'Code & Algorithms',     role:'Complexity & breakdown' },
+  { id:'slides',     toolId:'slides',     serverToolId:'pitch-builder',     label:'Slide Deck Outline',    role:'Study presentation slides' },
+  { id:'diagram',    toolId:'diagram',    serverToolId:'writing-to-image',  label:'Visual Diagram',        role:'Concept flowchart / diagram' },
+  { id:'research',   toolId:'newspaper',  serverToolId:'research-newspaper',label:'Research Material',     role:'Related context & reading' },
+  { id:'model3d',    toolId:'studio3d',   serverToolId:'3d-concept',        label:'3D Concept Notes',      role:'Spatial model brief' },
+  { id:'email',      toolId:'drafter',    serverToolId:'pro-drafter',       label:'Executive Draft',       role:'Follow-up study email' },
+];
+
+function buildLectureSourceText(l){
+  const parts = [];
+  if (l.title) parts.push(`Title: ${l.title} (${l.subject || 'General'})`);
+  if (l.cleanNotes) parts.push(l.cleanNotes);
+  if (Array.isArray(l.pastedEntries) && l.pastedEntries.length) {
+    parts.push(l.pastedEntries.map((p) => p.text || '').filter(Boolean).join('\n'));
+  }
+  if (Array.isArray(l.bookmarks) && l.bookmarks.length) {
+    parts.push('Bookmarks: ' + l.bookmarks.map((b) => `${fmtTime(b.t)} ${b.label}`).join('; '));
+  }
+  return parts.join('\n\n').trim();
+}
+
+function extractDifficultWordsLocal(text){
+  const lower = (text || '').toLowerCase();
+  const hits = [];
+  const seen = new Set();
+  for (const [en, ur, def] of GLOSSARY) {
+    if (lower.includes(en.toLowerCase()) && !seen.has(en)) {
+      seen.add(en);
+      hits.push({ word: en, urdu: ur, meaning: def });
+      if (hits.length >= 12) break;
+    }
+  }
+  if (!hits.length) {
+    const words = (text || '').match(/\b[A-Za-z]{6,}\b/g) || [];
+    const uniq = [...new Set(words.map((w) => w.toLowerCase()))].slice(0, 6);
+    for (const w of uniq) hits.push({ word: w, urdu: '—', meaning: 'Key term from lecture notes' });
+  }
+  return hits;
+}
+
+function buildQuizFromLectureLocal(l, srcText){
+  const lines = (srcText || '').split(/[\n.]+/).map((s) => s.trim()).filter((s) => s.length > 22 && s.length < 180);
+  const questions = [];
+  const words = extractDifficultWordsLocal(srcText);
+  for (let i = 0; i < Math.min(4, Math.max(words.length, 0)); i++) {
+    const target = words[i];
+    const distractors = words.filter((_, idx) => idx !== i).slice(0, 3).map((d) => d.meaning);
+    while (distractors.length < 3) distractors.push('General unrelated concept');
+    const options = [target.meaning, ...distractors];
+    questions.push({
+      q: `What best defines "${target.word}" (${target.urdu}) in the context of ${l.subject || 'this lecture'}?`,
+      options,
+      answer: target.meaning,
+    });
+  }
+  if (!questions.length && lines.length) {
+    questions.push({
+      q: `Which key idea was highlighted in "${l.title}"?`,
+      options: [lines[0].slice(0, 90), 'Unrelated laboratory procedure', 'None of the above', 'Optional background topic'],
+      answer: lines[0].slice(0, 90),
+    });
+  }
+  return questions;
+}
+
+function buildSimpleConceptSvg(title, points){
+  const safeTitle = esc(String(title || 'Concept Map').slice(0, 42));
+  const items = (points || []).slice(0, 4).map((p) => esc(String(p).slice(0, 28)));
+  while (items.length < 3) items.push('Key Point');
+  const boxes = items.map((t, i) => {
+    const x = 18 + i * (Math.floor(604 / items.length));
+    const w = Math.floor(568 / items.length);
+    return `<line x1="320" y1="54" x2="${x + Math.floor(w/2)}" y2="96" stroke="#2563EB" stroke-width="2"/>
+      <rect x="${x}" y="96" width="${w}" height="48" rx="10" fill="#EFF6FF" stroke="#2563EB" stroke-width="1.5"/>
+      <text x="${x + Math.floor(w/2)}" y="124" text-anchor="middle" font-family="system-ui,sans-serif" font-size="11.5" font-weight="600" fill="#0F172A">${t}</text>`;
+  }).join('');
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 164" style="width:100%;max-width:640px;height:auto;border:1px solid #DCE2EC;border-radius:10px;background:#fff">
+    <rect x="190" y="14" width="260" height="40" rx="10" fill="#0F172A"/>
+    <text x="320" y="38" text-anchor="middle" font-family="system-ui,sans-serif" font-size="13" font-weight="700" fill="#FFFFFF">${safeTitle}</text>
+    ${boxes}
+  </svg>`;
+}
+
+async function executeSinglePipelineStage(stage, l, srcText){
+  const tool = TOOLS.find((t) => t.id === stage.toolId);
+  if (!tool || !hasCloudToolAccess(tool)) {
+    const reqPlan = tierLabel(tool?.minTier || 'student');
+    return { status: 'locked', note: `Upgrade to ${reqPlan} plan to unlock`, output: null };
+  }
+  const hasRichText = srcText.length > 24;
+  const effectiveText = hasRichText ? srcText : `Lecture: ${l.title}. Subject: ${l.subject || 'General'}. Date: ${l.dateKey}.`;
+  const hasOnline = navigator.onLine;
+  const aiPayload = (extraPrompt) => ({
+    toolId: stage.serverToolId,
+    inputText: effectiveText,
+    prompt: `${extraPrompt} Lecture title: "${l.title}", Subject: "${l.subject}".`,
+  });
+
+  if (stage.id === 'ocr') {
+    if (!l.photos || !l.photos.length) {
+      return { status: 'done', note: 'No board photos attached (skipped)', output: '' };
+    }
+    if (!hasOnline) {
+      return { status: 'done', note: `${l.photos.length} board photo(s) attached (offline — connect for OCR)`, output: `${l.photos.length} board photo(s) saved with this lecture.` };
+    }
+    const p = l.photos[0];
+    const parts = String(p.dataUrl || '').split(',');
+    const b64 = parts[1] || '';
+    const mime = (parts[0]?.match(/data:([^;]+)/) || [])[1] || 'image/jpeg';
+    const res = await apiRequest('/api/tools/run', { method:'POST', body:{ toolId:'image-to-writing', imageBase64:b64, imageMimeType:mime, prompt:'Extract all board text and equations cleanly.' } });
+    if (!res.ok) return { status:'failed', note: res.error || 'OCR failed', output:null };
+    return { status:'done', note:'Extracted board text via AI', output: res.data?.content || '' };
+  }
+
+  if (stage.id === 'summary') {
+    if (hasOnline && hasRichText) {
+      const res = await apiRequest('/api/tools/run', { method:'POST', body: aiPayload('Create a concise executive summary and 5 key bullet points. Preserve English + Urdu terms.') });
+      if (res.ok && res.data?.content) {
+        const bullets = extractiveSummary(res.data.content, 5);
+        return { status:'done', note:'AI summary & key points ready', output: res.data.content, bullets };
+      }
+      if (!res.offline && res.status && res.status >= 400 && res.status !== 403) {
+        return { status:'failed', note: res.error || 'AI summary failed', output:null };
+      }
+    }
+    const sum = extractiveSummary(effectiveText, 5);
+    return { status:'done', note:'Generated offline summary', output: sum.map((s) => `• ${s}`).join('\n'), bullets: sum };
+  }
+
+  if (stage.id === 'flashcards') {
+    const localQuiz = buildQuizFromLectureLocal(l, effectiveText);
+    if (hasOnline && hasRichText) {
+      const res = await apiRequest('/api/tools/run', { method:'POST', body: aiPayload('Generate 5 concise active-recall Q&A flashcards and 3 MCQ quiz questions from this lecture.') });
+      if (res.ok && (res.data?.content || res.data?.cards)) {
+        return { status:'done', note:'Flashcards & quiz ready (AI)', output: res.data?.content || JSON.stringify(res.data?.cards || []), quiz: localQuiz };
+      }
+    }
+    return { status:'done', note:`Generated ${localQuiz.length} quiz question(s) offline`, output: localQuiz.map((q, i) => `Q${i+1}. ${q.q}`).join('\n'), quiz: localQuiz };
+  }
+
+  if (stage.id === 'urdu') {
+    const words = extractDifficultWordsLocal(effectiveText);
+    if (hasOnline && hasRichText) {
+      const res = await apiRequest('/api/tools/run', { method:'POST', body: aiPayload('List 8 difficult academic words from this lecture with their exact Urdu meanings and short English explanations.') });
+      if (res.ok && res.data?.content) {
+        return { status:'done', note:'Urdu meanings & glossary ready (AI)', output: res.data.content, words };
+      }
+    }
+    return { status:'done', note:`Matched ${words.length} term(s) offline`, output: words.map((w) => `${w.word} — ${w.urdu}: ${w.meaning}`).join('\n'), words };
+  }
+
+  if (stage.id === 'assignment') {
+    const mentionsHw = /assign|homework|submit|deadline|question|solve|exercise|lab|project|task/i.test(effectiveText) || (l.homework && l.homework.length > 0);
+    if (!mentionsHw) {
+      return { status:'done', note:'No assignment detected in lecture', output:'' };
+    }
+    if (hasOnline) {
+      const res = await apiRequest('/api/tools/run', { method:'POST', body: aiPayload('Extract and prepare a step-by-step solved assignment draft for any homework/tasks mentioned.') });
+      if (res.ok && res.data?.content) return { status:'done', note:'Assignment draft prepared (AI)', output: res.data.content };
+      return { status:'failed', note: res.error || 'Assignment solver failed', output:null };
+    }
+    return { status:'done', note:'Assignment checklist saved offline', output: (l.homework || ['Review mentioned exercise and submit before deadline.']).map((h, i) => `${i+1}. ${h}`).join('\n') };
+  }
+
+  if (stage.id === 'diagram') {
+    const pts = (l.summary && l.summary.length ? l.summary : extractiveSummary(effectiveText, 3)).map((s) => s.slice(0, 26));
+    const localSvg = buildSimpleConceptSvg(l.title, pts);
+    if (hasOnline) {
+      const res = await apiRequest('/api/tools/run', { method:'POST', body: { toolId:'writing-to-image', inputText:`Clean educational study diagram explaining: ${l.title} (${l.subject})` } });
+      if (res.ok && res.data?.imageUrl) {
+        return { status:'done', note:'Diagram generated (AI)', output: res.data.imageUrl, isImage: true };
+      }
+      return { status:'failed', note: res.error || 'Diagram failed', output:null };
+    }
+    return { status:'done', note:'Generated vector concept map offline', output: localSvg, isSvg: true };
+  }
+
+  if (stage.id === 'research') {
+    if (hasOnline) {
+      const res = await apiRequest('/api/tools/run', { method:'POST', body: aiPayload('Provide a concise related research brief with context and key study references.') });
+      if (res.ok && (res.data?.newspaper || res.data?.content)) {
+        const text = res.data?.content || `${res.data.newspaper?.leadStory?.headline || ''}\n${res.data.newspaper?.leadStory?.summary || ''}`;
+        return { status:'done', note:'Research context ready (AI)', output: text };
+      }
+      return { status:'failed', note: res.error || 'Research lookup failed', output:null };
+    }
+    return { status:'done', note:'Saved offline research checklist', output:`Key research focus for "${l.title}": review 3 primary sources, compare core methodology, and verify exam definitions.` };
+  }
+
+  // Remaining plan tools (voice, code, slides, model3d, email)
+  if (stage.id === 'code' && !/code|algorithm|program|sql|python|java|js|function|array|loop|graph|binary|api/i.test(effectiveText)) {
+    return { status:'done', note:'No code topic detected (ready in Tools tab)', output:'' };
+  }
+  if (stage.id === 'model3d' && !/3d|model|engine|molecule|bridge|circuit|anatomy|gear|beam|lens|structure|wave/i.test(effectiveText)) {
+    return { status:'done', note:'Non-spatial lecture (3D ready on demand)', output:'' };
+  }
+  if (hasOnline) {
+    const res = await apiRequest('/api/tools/run', { method:'POST', body: aiPayload(`Provide a compact ${stage.label} section (${stage.role}) for these lecture notes.`) });
+    if (res.ok && (res.data?.content || res.data?.scene)) {
+      const out = res.data?.content || `${res.data.scene?.title || ''}\n${res.data.scene?.summary || ''}`;
+      return { status:'done', note:`${stage.label} ready`, output: out };
+    }
+    return { status:'failed', note: res.error || `${stage.label} failed`, output:null };
+  }
+  return { status:'done', note:'Offline summary attached', output:`${stage.label} ready to run with Gemini AI when online.` };
+}
+
+function buildCompleteLecturePdfHtml(l){
+  const pipe = l.pipeline?.stages || {};
+  const summaryLines = (pipe.summary?.bullets && pipe.summary.bullets.length) ? pipe.summary.bullets : (l.summary || []);
+  const summaryText = pipe.summary?.output || '';
+  const words = pipe.urdu?.words || extractDifficultWordsLocal(buildLectureSourceText(l));
+  const quiz = pipe.flashcards?.quiz || buildQuizFromLectureLocal(l, buildLectureSourceText(l));
+  const diag = pipe.diagram;
+  const assignOut = pipe.assignment?.output || (l.homework || []).join('\n');
+  const researchOut = pipe.research?.output || '';
+  const extraSections = ['ocr','voice','code','slides','model3d','email']
+    .map((k) => ({ meta: PIPELINE_STAGES.find((s) => s.id === k), st: pipe[k] }))
+    .filter(({ st }) => st && st.status === 'done' && st.output);
+
+  const diagHtml = diag?.isImage && /^data:image\/|^https?:\/\//i.test(String(diag.output || ''))
+    ? `<img src="${esc(diag.output)}" alt="Diagram" style="max-width:100%;border-radius:8px;border:1px solid #DCE2EC">`
+    : (diag?.isSvg ? String(diag.output || '') : '');
+
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${esc(l.title)} — Complete Notes</title>
+<style>
+  body{font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:#0F172A;max-width:820px;margin:0 auto;padding:28px;line-height:1.55;background:#fff}
+  h1{margin:0 0 6px;font-size:24px;color:#0F172A}
+  h2{font-size:15px;text-transform:uppercase;letter-spacing:.05em;color:#1D4ED8;border-bottom:2px solid #E2E8F0;padding-bottom:4px;margin:22px 0 10px}
+  .meta{color:#475569;font-size:13px;margin-bottom:18px;padding:10px 14px;background:#F1F5F9;border-radius:8px}
+  ul,ol{margin:6px 0;padding-left:20px}
+  li{margin:4px 0;font-size:14px}
+  .pre{white-space:pre-wrap;font-size:13.5px;background:#F8FAFC;border:1px solid #E2E8F0;border-radius:8px;padding:12px}
+  table{width:100%;border-collapse:collapse;font-size:13.5px;margin-top:6px}
+  th,td{border:1px solid #CBD5E1;padding:7px 9px;text-align:left}
+  th{background:#EFF6FF;font-weight:700}
+  .quiz-q{margin:10px 0;padding:10px;border:1px solid #E2E8F0;border-radius:8px;page-break-inside:avoid}
+  .foot{margin-top:28px;padding-top:10px;border-top:1px solid #E2E8F0;font-size:11.5px;color:#64748B;text-align:center}
+  @media print{body{padding:12px}}
+</style></head><body>
+  <h1>${esc(l.title)}</h1>
+  <div class="meta"><strong>Subject:</strong> ${esc(l.subject || 'General')} &nbsp;|&nbsp; <strong>Date:</strong> ${esc(l.dateKey || l.date || todayKey())} &nbsp;|&nbsp; <strong>Duration:</strong> ${esc(fmtShort(l.durationSec))} &nbsp;|&nbsp; <strong>Generated:</strong> ${esc(new Date().toLocaleDateString())}</div>
+
+  <h2>1. Summary &amp; Key Points</h2>
+  ${summaryLines.length ? `<ul>${summaryLines.map((s) => `<li>${esc(s)}</li>`).join('')}</ul>` : ''}
+  ${summaryText && !summaryLines.length ? `<div class="pre">${esc(summaryText)}</div>` : ''}
+
+  <h2>2. Full Lecture Notes</h2>
+  <div class="pre">${esc(l.cleanNotes || buildLectureSourceText(l) || 'No text notes added yet.')}</div>
+
+  ${words.length ? `<h2>3. Difficult Words &amp; Urdu Meanings</h2>
+  <table><thead><tr><th>Term</th><th>Urdu</th><th>Meaning</th></tr></thead><tbody>
+  ${words.map((w) => `<tr><td><strong>${esc(w.word)}</strong></td><td dir="rtl">${esc(w.urdu)}</td><td>${esc(w.meaning)}</td></tr>`).join('')}
+  </tbody></table>` : ''}
+
+  ${diagHtml ? `<h2>4. Diagram / Visual Map</h2><div style="text-align:center;margin:8px 0">${diagHtml}</div>` : ''}
+
+  ${assignOut ? `<h2>5. Assignment &amp; Homework</h2><div class="pre">${esc(assignOut)}</div>` : ''}
+
+  ${researchOut ? `<h2>6. Related Research Material</h2><div class="pre">${esc(researchOut)}</div>` : ''}
+
+  ${extraSections.length ? `<h2>7. Additional Study Notes</h2>${extraSections.map(({meta, st}) => `<h3 style="font-size:13.5px;margin:12px 0 4px">${esc(meta?.label || 'Tool')}</h3><div class="pre">${esc(st.output)}</div>`).join('')}` : ''}
+
+  ${quiz.length ? `<h2>8. Practice Quiz</h2>${quiz.map((q, i) => `<div class="quiz-q"><strong>Q${i+1}. ${esc(q.q)}</strong><ol type="A">${(q.options||[]).map((opt) => `<li>${esc(opt)}</li>`).join('')}</ol><div style="font-size:12px;color:#047857;margin-top:4px"><em>Answer: ${esc(q.answer)}</em></div></div>`).join('')}` : ''}
+
+  <div class="foot">Qalam Studio — Complete Lecture Study Notes · Saved to Calendar (${esc(l.dateKey || todayKey())})</div>
+</body></html>`;
+}
+
+function renderPipelineCard(l){
+  const pipe = l.pipeline;
+  const stages = pipe?.stages || {};
+  const running = Boolean(pipe?.running);
+  const doneCount = PIPELINE_STAGES.filter((s) => stages[s.id]?.status === 'done').length;
+  const lockedCount = PIPELINE_STAGES.filter((s) => stages[s.id]?.status === 'locked').length;
+  const failCount = PIPELINE_STAGES.filter((s) => stages[s.id]?.status === 'failed').length;
+  const pct = pipe ? Math.round(((doneCount + lockedCount + failCount) / PIPELINE_STAGES.length) * 100) : 0;
+
+  return `<section class="card stack no-print" id="pipelineCard">
+    <div class="between" style="flex-wrap:wrap;gap:8px">
+      <div>
+        <h2 class="h2">Automatic Lecture Pipeline</h2>
+        <div class="meta">${pipe ? (running ? `Running tools automatically... (${doneCount} done)` : `${doneCount} completed · ${lockedCount} locked${failCount ? ` · ${failCount} failed` : ''}`) : 'Runs your plan tools automatically and builds one complete study PDF.'}</div>
+      </div>
+      <div class="row-wrap">
+        <button type="button" class="btn btn-sm btn-secondary" ${running?'disabled':''} onclick="runLecturePipeline('${esc(l.id)}',{auto:false})">${running?'Running...':(pipe?'Re-Run Pipeline':'Run Pipeline Now')}</button>
+        ${l.completePdfHtml ? `<button type="button" class="btn btn-sm btn-primary" onclick="printCompleteLecturePdf('${esc(l.id)}')">Print / Save PDF</button>` : ''}
+        ${l.completePdfHtml ? `<button type="button" class="btn btn-sm btn-secondary" onclick="downloadCompleteLecturePdf('${esc(l.id)}')">Download Notes</button>` : ''}
+      </div>
+    </div>
+    ${pipe ? `<div class="pipe-progress"><div class="pipe-bar" style="width:${pct}%"></div></div>
+    <div class="pipe-list">${PIPELINE_STAGES.map((s) => {
+      const st = stages[s.id] || { status:'pending', note:'Queued...' };
+      const badgeCls = st.status === 'done' ? 'pill-green' : st.status === 'working' ? 'pill-blue' : st.status === 'failed' ? 'pill-rose' : 'pill-amber';
+      const badgeTxt = st.status === 'done' ? 'Done' : st.status === 'working' ? 'Working' : st.status === 'failed' ? 'Failed' : st.status === 'locked' ? 'Locked' : 'Queued';
+      return `<div class="pipe-row ${esc(st.status)}">
+        ${st.status === 'working' ? '<span class="pipe-spin"></span>' : ''}
+        <div style="flex:1;min-width:0">
+          <div style="font-size:13px;font-weight:700">${esc(s.label)}</div>
+          <div class="meta" style="font-size:11.5px">${esc(st.note || s.role)}</div>
+        </div>
+        ${st.status === 'failed' ? `<button type="button" class="btn btn-sm btn-secondary" onclick="retryPipelineStage('${esc(l.id)}','${esc(s.id)}')">Retry</button>` : ''}
+        ${st.status === 'locked' ? `<button type="button" class="btn btn-sm btn-ghost" style="color:var(--accent)" onclick="goTab('plans')">Upgrade</button>` : ''}
+        <span class="pill-tag ${badgeCls}">${badgeTxt}</span>
+      </div>`;
+    }).join('')}</div>` : ''}
+  </section>`;
+}
+
+window.runLecturePipeline = async (lectureId, opts = {}) => {
+  const l = state.lectures.find((x) => x.id === lectureId);
+  if (!l) return;
+  const stages = {};
+  for (const s of PIPELINE_STAGES) {
+    const tool = TOOLS.find((t) => t.id === s.toolId);
+    const allowed = tool && hasCloudToolAccess(tool);
+    stages[s.id] = allowed
+      ? { status:'pending', note:'Waiting in queue...', output:null }
+      : { status:'locked', note:`Locked — upgrade to ${tierLabel(tool?.minTier || 'student')} plan`, output:null };
+  }
+  l.pipeline = { running: true, startedAt: Date.now(), stages };
+  await dbPut('lectures', l);
+  if (state.selectedLectureId === l.id) render();
+
+  const srcText = buildLectureSourceText(l);
+  for (const s of PIPELINE_STAGES) {
+    if (stages[s.id].status === 'locked') continue;
+    stages[s.id] = { status:'working', note:'Running...', output:null };
+    l.pipeline.stages = stages;
+    if (state.selectedLectureId === l.id) {
+      const mount = $('#pipelineCard');
+      if (mount) mount.outerHTML = renderPipelineCard(l);
+    }
+    try {
+      const res = await executeSinglePipelineStage(s, l, srcText);
+      stages[s.id] = res;
+      if (s.id === 'summary' && Array.isArray(res.bullets) && res.bullets.length) {
+        l.summary = res.bullets;
+      }
+    } catch (err) {
+      stages[s.id] = { status:'failed', note: err?.message || 'Unexpected error', output:null };
+    }
+    l.pipeline.stages = stages;
+    await dbPut('lectures', l);
+    if (state.selectedLectureId === l.id) {
+      const mount = $('#pipelineCard');
+      if (mount) mount.outerHTML = renderPipelineCard(l);
+    }
+  }
+  l.pipeline.running = false;
+  l.pipeline.completedAt = Date.now();
+  l.completePdfHtml = buildCompleteLecturePdfHtml(l);
+  await dbPut('lectures', l);
+  await loadAllData();
+  if (state.selectedLectureId === l.id) render();
+  if (!opts.auto) toast('Complete Notes PDF ready!');
+  else toast('Auto pipeline complete — PDF saved to calendar!');
+  syncLectureToCloudSilent(l);
+};
+
+window.retryPipelineStage = async (lectureId, stageId) => {
+  const l = state.lectures.find((x) => x.id === lectureId);
+  const stage = PIPELINE_STAGES.find((s) => s.id === stageId);
+  if (!l || !stage) return;
+  if (!l.pipeline) l.pipeline = { running:false, stages:{} };
+  l.pipeline.stages[stageId] = { status:'working', note:'Retrying...', output:null };
+  if (state.selectedLectureId === l.id) render();
+  const res = await executeSinglePipelineStage(stage, l, buildLectureSourceText(l));
+  l.pipeline.stages[stageId] = res;
+  if (stageId === 'summary' && Array.isArray(res.bullets) && res.bullets.length) l.summary = res.bullets;
+  l.completePdfHtml = buildCompleteLecturePdfHtml(l);
+  await dbPut('lectures', l);
+  await loadAllData();
+  render();
+  toast(res.status === 'done' ? `${stage.label} completed!` : `${stage.label} failed again.`);
+  syncLectureToCloudSilent(l);
+};
+
+window.generateCompleteNotesPdf = async (lectureId) => {
+  const l = state.lectures.find((x) => x.id === lectureId);
+  if (!l) return;
+  if (!l.pipeline || !l.pipeline.completedAt) {
+    await window.runLecturePipeline(lectureId, { auto: false });
+  } else {
+    l.completePdfHtml = buildCompleteLecturePdfHtml(l);
+    await dbPut('lectures', l);
+    await loadAllData();
+    syncLectureToCloudSilent(l);
+  }
+  window.printCompleteLecturePdf(lectureId);
+};
+
+window.printCompleteLecturePdf = (lectureId) => {
+  const l = state.lectures.find((x) => x.id === lectureId);
+  if (!l) return;
+  const html = l.completePdfHtml || buildCompleteLecturePdfHtml(l);
+  const old = $('#qalamPdfFrame');
+  if (old) old.remove();
+  const frame = document.createElement('iframe');
+  frame.id = 'qalamPdfFrame';
+  frame.style.cssText = 'position:fixed;right:0;bottom:0;width:0;height:0;border:0;visibility:hidden';
+  document.body.appendChild(frame);
+  frame.srcdoc = html;
+  frame.onload = () => {
+    try { frame.contentWindow.focus(); frame.contentWindow.print(); }
+    catch { window.downloadCompleteLecturePdf(lectureId); }
+  };
+};
+
+window.downloadCompleteLecturePdf = (lectureId) => {
+  const l = state.lectures.find((x) => x.id === lectureId);
+  if (!l) return;
+  const html = l.completePdfHtml || buildCompleteLecturePdfHtml(l);
+  const name = `${(l.title || 'lecture').replace(/[^a-z0-9]+/gi,'-').slice(0,40)}-${l.dateKey || todayKey()}-notes.html`;
+  downloadBlob(new Blob([html], { type:'text/html;charset=utf-8' }), name);
+  toast('Complete notes downloaded! Open & Print to PDF anytime.');
 };
 window.showPhotoZoom = (lecId, idx) => {
   const l = state.lectures.find((x) => x.id === lecId);
@@ -4389,6 +5077,8 @@ window.submitLogin = async (e) => {
     state.tab = 'profile';
     state.adminView.open = true;
     await loadAdminOverview();
+  } else {
+    window.restoreCloudBackupSilent().catch(() => {});
   }
   render();
 };
@@ -4570,6 +5260,27 @@ window.syncCloudBackup = async () => {
   render();
 };
 
+window.restoreCloudBackupSilent = async () => {
+  if (!state.auth.token || !navigator.onLine) return;
+  const res = await apiRequest('/api/supabase/backup');
+  if (!res.ok || !res.data || res.data.empty) return;
+  let count = 0;
+  for (const s of (res.data.subjects || [])) {
+    if (s && s.id) { await dbPut('subjects', s); count++; }
+  }
+  for (const l of (res.data.lectures || [])) {
+    if (l && l.id) {
+      const existing = await dbGet('lectures', l.id);
+      await dbPut('lectures', { ...(existing || {}), ...l, dateKey: l.dateKey || l.date || existing?.dateKey || todayKey(), status: existing?.status || 'saved_cloud' });
+      count++;
+    }
+  }
+  if (count > 0) {
+    await loadAllData();
+    render();
+  }
+};
+
 window.restoreCloudBackup = async () => {
   if (!state.auth.token) {
     toast('Sign in first to restore your cloud backup.');
@@ -4596,7 +5307,7 @@ window.restoreCloudBackup = async () => {
   for (const l of (res.data.lectures || [])) {
     if (l && l.id) {
       const existing = await dbGet('lectures', l.id);
-      await dbPut('lectures', { ...(existing || {}), ...l, status: 'saved' });
+      await dbPut('lectures', { ...(existing || {}), ...l, dateKey: l.dateKey || l.date || existing?.dateKey || todayKey(), status: 'saved' });
       count++;
     }
   }
