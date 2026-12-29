@@ -333,13 +333,17 @@ function renderOAuthCallbackHtml(success: boolean, errorMessage?: string): strin
 </html>`;
 }
 
-// Email delivery status & sender (Resend HTTPS API or SMTP via nodemailer)
-function getEmailServiceStatus(): { configured: boolean; provider: 'resend' | 'smtp' | 'none'; from: string } {
+// Email delivery status & sender (Brevo HTTPS API, Resend HTTPS API, or SMTP)
+function getEmailServiceStatus(): { configured: boolean; provider: 'brevo' | 'resend' | 'smtp' | 'none'; from: string } {
+  const brevoKey = (process.env['BREVO_API_KEY'] || '').trim();
   const resendKey = (process.env['RESEND_API_KEY'] || '').trim();
   const fromEnv = (process.env['EMAIL_FROM'] || '').trim();
   const smtpHost = (process.env['SMTP_HOST'] || '').trim();
   const smtpUser = (process.env['SMTP_USER'] || '').trim();
   const smtpPass = (process.env['SMTP_PASS'] || '').trim();
+  if (brevoKey && fromEnv) {
+    return { configured: true, provider: 'brevo', from: fromEnv };
+  }
   if (resendKey && fromEnv) {
     return { configured: true, provider: 'resend', from: fromEnv };
   }
@@ -347,6 +351,12 @@ function getEmailServiceStatus(): { configured: boolean; provider: 'resend' | 's
     return { configured: true, provider: 'smtp', from: fromEnv || smtpUser };
   }
   return { configured: false, provider: 'none', from: '' };
+}
+
+function parseFromAddress(from: string): { name: string; email: string } {
+  const m = from.match(/^\s*(.*?)\s*<\s*([^>]+)\s*>\s*$/);
+  if (m) return { name: m[1].replace(/^"|"$/g, '') || 'Qalam Studio', email: m[2].trim() };
+  return { name: 'Qalam Studio', email: from.trim() };
 }
 
 async function sendAuthEmail(params: {
@@ -357,14 +367,38 @@ async function sendAuthEmail(params: {
 }): Promise<{ ok: boolean; error?: string; notConfigured?: boolean }> {
   const svc = getEmailServiceStatus();
   if (!svc.configured) {
-    console.warn(`[Qalam Studio] Email service not configured (RESEND_API_KEY+EMAIL_FROM or SMTP_HOST+SMTP_USER+SMTP_PASS). Could not send "${params.subject}" to ${params.to}.`);
+    console.warn(`[Qalam Studio] Email service not configured (BREVO_API_KEY+EMAIL_FROM). Could not send "${params.subject}" to ${params.to}.`);
     return {
       ok: false,
       notConfigured: true,
-      error: 'Email delivery service is not configured on the server yet. Please ask the administrator to configure RESEND_API_KEY/EMAIL_FROM or SMTP credentials.',
+      error: 'Email delivery service is not configured on the server yet. Please ask the administrator to configure BREVO_API_KEY and EMAIL_FROM.',
     };
   }
   try {
+    if (svc.provider === 'brevo') {
+      const sender = parseFromAddress(svc.from);
+      const resp = await fetch('https://api.brevo.com/v3/smtp/email', {
+        method: 'POST',
+        headers: {
+          'api-key': (process.env['BREVO_API_KEY'] || '').trim(),
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({
+          sender: { name: sender.name, email: sender.email },
+          to: [{ email: params.to }],
+          subject: params.subject,
+          textContent: params.text,
+          htmlContent: params.html,
+        }),
+      });
+      if (!resp.ok) {
+        const errBody = await resp.text().catch(() => '');
+        console.error('[Qalam Studio] Brevo email error:', resp.status, errBody.slice(0, 300));
+        return { ok: false, error: 'Failed to send verification email. Please try again in a moment.' };
+      }
+      return { ok: true };
+    }
     if (svc.provider === 'resend') {
       const resp = await fetch('https://api.resend.com/emails', {
         method: 'POST',
