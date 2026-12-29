@@ -1,7 +1,9 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import cookieParser from 'cookie-parser';
 import dotenv from 'dotenv';
 import express from 'express';
+import nodemailer from 'nodemailer';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -134,6 +136,14 @@ interface AuthAccount {
   accessStatus: 'active' | 'suspended';
   toolOverrides: string[];
   blockedTools: string[];
+  emailVerified: boolean;
+  emailVerifiedAt: number | null;
+  authProvider: 'password' | 'google' | 'both';
+  tokenVersion: number;
+  legacyAccount: boolean;
+  failedLoginCount: number;
+  lockedUntil: number | null;
+  lastLoginAt: number | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -177,11 +187,561 @@ const DEFAULT_PAYOUT_CONFIG: PayoutSettings = {
 };
 
 const authAccounts = new Map<string, AuthAccount>();
+const authAccountsFetchedAt = new Map<string, number>();
+const AUTH_CACHE_TTL_MS = 30 * 1000;
 const localPayments = new Map<string, PaymentRecord>();
 const userCloudBackups = new Map<string, UserCloudBackup>();
 const loginFailBuckets = new Map<string, { count: number; resetAt: number }>();
+const otpSendBuckets = new Map<string, { count: number; resetAt: number }>();
+const revokedSessionJtis = new Map<string, number>(); // jti -> expMs
+const localOtpStore = new Map<string, OtpRecord>(); // `${email}:${purpose}` -> OtpRecord
 let claimedAdminPasswordHash: string | null = null;
+let claimedAdminTokenVersion = 1;
 let currentPayoutSettings: PayoutSettings = { ...DEFAULT_PAYOUT_CONFIG };
+
+interface OtpRecord {
+  id: string;
+  email: string;
+  purpose: 'verify_email' | 'reset_password';
+  codeHash: string;
+  attempts: number;
+  maxAttempts: number;
+  expiresAt: number;
+  consumedAt: number | null;
+  resendAfter: number;
+  createdAt: number;
+}
+
+const OTP_TTL_MS = 10 * 60 * 1000;
+const OTP_MAX_ATTEMPTS = 5;
+const OTP_RESEND_COOLDOWN_MS = 60 * 1000;
+const LOGIN_MAX_FAILS = 5;
+const LOGIN_LOCKOUT_MS = 15 * 60 * 1000;
+
+const DISPOSABLE_EMAIL_DOMAINS = new Set([
+  'mailinator.com',
+  'tempmail.com',
+  'temp-mail.org',
+  '10minutemail.com',
+  'guerrillamail.com',
+  'guerrillamailblock.com',
+  'yopmail.com',
+  'throwawaymail.com',
+  'fakeinbox.com',
+  'trashmail.com',
+  'getnada.com',
+  'sharklasers.com',
+  'dispostable.com',
+  'maildrop.cc',
+  'mintemail.com',
+]);
+
+// Google OAuth state + cookie-session stores (anchored on globalThis per OAuth guidelines)
+const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
+const OAUTH_MAX_PENDING_STATES = 1000;
+const OAUTH_STATE_COOKIE_NAME = 'qs_oauth_state_nonce';
+const OAUTH_SESSION_COOKIE_NAME = 'qs_oauth_session';
+
+const oauthGlobal = globalThis as typeof globalThis & {
+  __qsOAuthPendingStates?: Map<string, { nonceHash: string; expiresAt: number }>;
+};
+const oauthPendingStates = (oauthGlobal.__qsOAuthPendingStates ??= new Map());
+
+function getAppUrl(): string {
+  const raw = (process.env['APP_URL'] || `http://localhost:${PORT}`).trim();
+  return raw.replace(/\/+$/, '');
+}
+
+function getExpectedAppOrigin(): string {
+  try {
+    return new URL(getAppUrl()).origin;
+  } catch {
+    return `http://localhost:${PORT}`;
+  }
+}
+
+function isAllowedCookieMutationOrigin(originHeader: string | undefined): boolean {
+  if (!originHeader) return false;
+  return (
+    originHeader === getExpectedAppOrigin() ||
+    originHeader === 'https://qalamstudio.netlify.app' ||
+    originHeader === 'capacitor://localhost' ||
+    /^https?:\/\/localhost(:\d+)?$/i.test(originHeader)
+  );
+}
+
+function isGoogleOAuthConfigured(): boolean {
+  return Boolean((process.env['GOOGLE_CLIENT_ID'] || '').trim() && (process.env['GOOGLE_CLIENT_SECRET'] || '').trim());
+}
+
+function sha256Hex(value: string): string {
+  return crypto.createHash('sha256').update(value, 'utf8').digest('hex');
+}
+
+function createOAuthState(): { state: string; nonce: string } {
+  const now = Date.now();
+  for (const [k, v] of oauthPendingStates.entries()) {
+    if (v.expiresAt <= now) oauthPendingStates.delete(k);
+  }
+  while (oauthPendingStates.size >= OAUTH_MAX_PENDING_STATES) {
+    const oldest = oauthPendingStates.keys().next().value;
+    if (!oldest) break;
+    oauthPendingStates.delete(oldest);
+  }
+  const state = crypto.randomBytes(32).toString('hex');
+  const nonce = crypto.randomBytes(32).toString('hex');
+  oauthPendingStates.set(state, { nonceHash: sha256Hex(nonce), expiresAt: now + OAUTH_STATE_TTL_MS });
+  return { state, nonce };
+}
+
+function consumeOAuthState(incomingState: string | undefined, cookieNonce: string | undefined): boolean {
+  if (!incomingState || !cookieNonce) return false;
+  const entry = oauthPendingStates.get(incomingState);
+  if (!entry) return false;
+  oauthPendingStates.delete(incomingState);
+  if (entry.expiresAt <= Date.now()) return false;
+  const expectedBuf = Buffer.from(entry.nonceHash, 'utf8');
+  const actualBuf = Buffer.from(sha256Hex(cookieNonce), 'utf8');
+  return expectedBuf.length === actualBuf.length && crypto.timingSafeEqual(expectedBuf, actualBuf);
+}
+
+function renderOAuthCallbackHtml(success: boolean, errorMessage?: string): string {
+  const payload = success
+    ? { type: 'OAUTH_AUTH_SUCCESS' }
+    : { type: 'OAUTH_AUTH_ERROR', error: errorMessage || 'Google sign-in failed.' };
+  const safeJson = JSON.stringify(payload).replace(/</g, '\\u003c');
+  const statusText = success
+    ? 'Google sign-in complete. This window will close automatically.'
+    : 'Google sign-in could not be completed. You can close this window and try again.';
+  return `<!doctype html>
+<html>
+  <head><meta charset="utf-8" /><title>Qalam Studio Sign-In</title></head>
+  <body style="font-family:system-ui,-apple-system,sans-serif;padding:32px;text-align:center;color:#0B1F44;background:#F0F5FC">
+    <script>
+      (function () {
+        var msg = ${safeJson};
+        if (window.opener) {
+          window.opener.postMessage(msg, window.location.origin);
+          window.close();
+        } else {
+          window.location.href = '/';
+        }
+      })();
+    </script>
+    <p>${statusText}</p>
+  </body>
+</html>`;
+}
+
+// Email delivery status & sender (Resend HTTPS API or SMTP via nodemailer)
+function getEmailServiceStatus(): { configured: boolean; provider: 'resend' | 'smtp' | 'none'; from: string } {
+  const resendKey = (process.env['RESEND_API_KEY'] || '').trim();
+  const fromEnv = (process.env['EMAIL_FROM'] || '').trim();
+  const smtpHost = (process.env['SMTP_HOST'] || '').trim();
+  const smtpUser = (process.env['SMTP_USER'] || '').trim();
+  const smtpPass = (process.env['SMTP_PASS'] || '').trim();
+  if (resendKey && fromEnv) {
+    return { configured: true, provider: 'resend', from: fromEnv };
+  }
+  if (smtpHost && smtpUser && smtpPass) {
+    return { configured: true, provider: 'smtp', from: fromEnv || smtpUser };
+  }
+  return { configured: false, provider: 'none', from: '' };
+}
+
+async function sendAuthEmail(params: {
+  to: string;
+  subject: string;
+  text: string;
+  html: string;
+}): Promise<{ ok: boolean; error?: string; notConfigured?: boolean }> {
+  const svc = getEmailServiceStatus();
+  if (!svc.configured) {
+    console.warn(`[Qalam Studio] Email service not configured (RESEND_API_KEY+EMAIL_FROM or SMTP_HOST+SMTP_USER+SMTP_PASS). Could not send "${params.subject}" to ${params.to}.`);
+    return {
+      ok: false,
+      notConfigured: true,
+      error: 'Email delivery service is not configured on the server yet. Please ask the administrator to configure RESEND_API_KEY/EMAIL_FROM or SMTP credentials.',
+    };
+  }
+  try {
+    if (svc.provider === 'resend') {
+      const resp = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${(process.env['RESEND_API_KEY'] || '').trim()}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          from: svc.from,
+          to: [params.to],
+          subject: params.subject,
+          text: params.text,
+          html: params.html,
+        }),
+      });
+      if (!resp.ok) {
+        const errBody = await resp.text().catch(() => '');
+        console.error('[Qalam Studio] Resend email error:', resp.status, errBody.slice(0, 300));
+        return { ok: false, error: 'Failed to send verification email. Please try again in a moment.' };
+      }
+      return { ok: true };
+    }
+    const port = Number((process.env['SMTP_PORT'] || '587').trim()) || 587;
+    const transporter = nodemailer.createTransport({
+      host: (process.env['SMTP_HOST'] || '').trim(),
+      port,
+      secure: port === 465,
+      auth: {
+        user: (process.env['SMTP_USER'] || '').trim(),
+        pass: (process.env['SMTP_PASS'] || '').trim(),
+      },
+    });
+    await transporter.sendMail({
+      from: svc.from,
+      to: params.to,
+      subject: params.subject,
+      text: params.text,
+      html: params.html,
+    });
+    return { ok: true };
+  } catch (err) {
+    console.error('[Qalam Studio] Email send error:', getErrorMessage(err));
+    return { ok: false, error: 'Failed to send email right now. Please try again shortly.' };
+  }
+}
+
+function buildOtpEmailContent(purpose: 'verify_email' | 'reset_password', code: string, name?: string) {
+  const safeName = (name || 'there').replace(/[<>&"]/g, '');
+  const isReset = purpose === 'reset_password';
+  const title = isReset ? 'Reset Your Qalam Studio Password' : 'Verify Your Qalam Studio Email';
+  const intro = isReset
+    ? `Hi ${safeName}, we received a request to reset your Qalam Studio password. Use the 6-digit verification code below to set a new password:`
+    : `Hi ${safeName}, welcome to Qalam Studio! Enter the 6-digit verification code below to verify your email address and activate your account:`;
+  const subject = isReset ? `${code} is your Qalam Studio password reset code` : `${code} is your Qalam Studio verification code`;
+  const text = `${intro}\n\nVerification Code: ${code}\n\nThis code expires in 10 minutes and can be used once (maximum 5 attempts).\nIf you did not request this, you can safely ignore this email.`;
+  const html = `<!doctype html><html><body style="margin:0;padding:24px;background:#F0F5FC;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;color:#0B1F44">
+    <div style="max-width:480px;margin:0 auto;background:#FFFFFF;border-radius:18px;padding:28px;border:1px solid #E0E9F5">
+      <div style="font-size:18px;font-weight:700;color:#1D4ED8;margin-bottom:8px">Qalam Studio</div>
+      <h1 style="font-size:20px;margin:0 0 12px;color:#0B1F44">${title}</h1>
+      <p style="font-size:14px;line-height:1.55;color:#4A5D7A;margin:0 0 20px">${intro}</p>
+      <div style="background:#EAF3FF;border:1px solid #BFDBFE;border-radius:14px;padding:18px;text-align:center;margin:0 0 20px">
+        <span style="font-size:32px;font-weight:800;letter-spacing:8px;color:#1E3A8A;font-family:ui-monospace,SFMono-Regular,Menlo,monospace">${code}</span>
+      </div>
+      <p style="font-size:12.5px;line-height:1.5;color:#64748B;margin:0">
+        This code expires in <strong>10 minutes</strong> and allows at most <strong>5 attempts</strong>.<br/>
+        Never share this code with anyone. If you did not request this, ignore this email.
+      </p>
+    </div>
+  </body></html>`;
+  return { subject, text, html };
+}
+
+function validateEmailStrict(raw: string): { ok: boolean; email: string; error?: string } {
+  const email = String(raw || '').trim().toLowerCase().slice(0, 160);
+  if (!email) return { ok: false, email, error: 'Please enter your email address.' };
+  if (/\s/.test(email)) return { ok: false, email, error: 'Email address cannot contain spaces.' };
+  const parts = email.split('@');
+  if (parts.length !== 2) return { ok: false, email, error: 'Please enter a valid email address.' };
+  const [local, domain] = parts;
+  if (!local || local.length > 64 || !domain || domain.length > 253) {
+    return { ok: false, email, error: 'Please enter a valid email address.' };
+  }
+  if (!/^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+$/i.test(local) || local.startsWith('.') || local.endsWith('.') || local.includes('..')) {
+    return { ok: false, email, error: 'Please enter a valid email address.' };
+  }
+  if (!/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/i.test(domain)) {
+    return { ok: false, email, error: 'Please enter a valid email domain (for example, name@gmail.com).' };
+  }
+  const tld = domain.split('.').pop() || '';
+  if (tld.length < 2 || !/^[a-z]+$/i.test(tld)) {
+    return { ok: false, email, error: 'Please enter a valid email domain.' };
+  }
+  if (DISPOSABLE_EMAIL_DOMAINS.has(domain)) {
+    return { ok: false, email, error: 'Temporary or disposable email addresses are not allowed. Please use a real email address.' };
+  }
+  return { ok: true, email };
+}
+
+function validatePasswordStrength(password: string, email = ''): { ok: boolean; error?: string } {
+  const p = String(password || '');
+  if (p.length < 8) return { ok: false, error: 'Password must be at least 8 characters long.' };
+  if (p.length > 128) return { ok: false, error: 'Password must be 128 characters or fewer.' };
+  if (!/[a-z]/.test(p)) return { ok: false, error: 'Password must include at least one lowercase letter.' };
+  if (!/[A-Z]/.test(p)) return { ok: false, error: 'Password must include at least one uppercase letter.' };
+  if (!/[0-9]/.test(p)) return { ok: false, error: 'Password must include at least one number.' };
+  const lower = p.toLowerCase();
+  const common = ['password123', 'password1', '12345678', 'qwerty123', 'admin1234', 'letmein123'];
+  if (common.includes(lower)) return { ok: false, error: 'Please choose a stronger, less common password.' };
+  const localPart = email.split('@')[0]?.toLowerCase() || '';
+  if (localPart.length >= 4 && lower.includes(localPart)) {
+    return { ok: false, error: 'Password should not contain your email name.' };
+  }
+  return { ok: true };
+}
+
+function hashOtpCode(email: string, purpose: string, code: string): string {
+  return crypto
+    .createHmac('sha256', SESSION_SECRET)
+    .update(`${email.toLowerCase()}:${purpose}:${code}`)
+    .digest('hex');
+}
+
+function checkOtpSendRateLimit(ip: string, email: string): { ok: boolean; error?: string } {
+  const now = Date.now();
+  const checkKey = (key: string, max: number, windowMs: number) => {
+    const b = otpSendBuckets.get(key);
+    if (!b || now > b.resetAt) {
+      otpSendBuckets.set(key, { count: 1, resetAt: now + windowMs });
+      return true;
+    }
+    if (b.count >= max) return false;
+    b.count += 1;
+    return true;
+  };
+  if (!checkKey(`otp_email:${email}`, 5, 15 * 60 * 1000)) {
+    return { ok: false, error: 'Too many verification codes requested for this email. Please wait 15 minutes.' };
+  }
+  if (!checkKey(`otp_ip:${ip}`, 15, 15 * 60 * 1000)) {
+    return { ok: false, error: 'Too many verification requests from this network. Please wait a few minutes.' };
+  }
+  return { ok: true };
+}
+
+async function getLatestOtp(email: string, purpose: 'verify_email' | 'reset_password'): Promise<OtpRecord | null> {
+  const cleanEmail = email.trim().toLowerCase();
+  const { client, configured } = getSupabaseServer();
+  if (configured && client) {
+    try {
+      const { data, error } = await client
+        .from('auth_otps')
+        .select('*')
+        .eq('email', cleanEmail)
+        .eq('purpose', purpose)
+        .order('created_at', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      if (!error && data) {
+        const rec: OtpRecord = {
+          id: String(data.id),
+          email: cleanEmail,
+          purpose,
+          codeHash: String(data.code_hash || ''),
+          attempts: Number(data.attempts || 0),
+          maxAttempts: Number(data.max_attempts || OTP_MAX_ATTEMPTS),
+          expiresAt: Date.parse(String(data.expires_at)) || 0,
+          consumedAt: data.consumed_at ? Date.parse(String(data.consumed_at)) || 0 : null,
+          resendAfter: Date.parse(String(data.resend_after)) || 0,
+          createdAt: Date.parse(String(data.created_at)) || 0,
+        };
+        localOtpStore.set(`${cleanEmail}:${purpose}`, rec);
+        return rec;
+      }
+    } catch {
+      // fall through to localOtpStore
+    }
+  }
+  return localOtpStore.get(`${cleanEmail}:${purpose}`) || null;
+}
+
+async function issueAndSendOtp(params: {
+  email: string;
+  purpose: 'verify_email' | 'reset_password';
+  name?: string;
+  enforceCooldown?: boolean;
+}): Promise<{ ok: boolean; resendCooldownSec?: number; status?: number; error?: string; notConfigured?: boolean }> {
+  const cleanEmail = params.email.trim().toLowerCase();
+  const now = Date.now();
+  const latest = await getLatestOtp(cleanEmail, params.purpose);
+  if (params.enforceCooldown !== false && latest && latest.resendAfter > now) {
+    const waitSec = Math.max(1, Math.ceil((latest.resendAfter - now) / 1000));
+    return {
+      ok: false,
+      status: 429,
+      resendCooldownSec: waitSec,
+      error: `Please wait ${waitSec} seconds before requesting a new code.`,
+    };
+  }
+
+  // Fail honestly before storing OTP if email delivery isn't configured
+  const svc = getEmailServiceStatus();
+  if (!svc.configured) {
+    return {
+      ok: false,
+      status: 500,
+      notConfigured: true,
+      error: 'Email delivery service is not configured on the server yet. Please ask the administrator to configure RESEND_API_KEY + EMAIL_FROM (or SMTP settings) in Secrets.',
+    };
+  }
+
+  const code = String(crypto.randomInt(100000, 1000000));
+  const rec: OtpRecord = {
+    id: `otp_${crypto.randomBytes(8).toString('hex')}`,
+    email: cleanEmail,
+    purpose: params.purpose,
+    codeHash: hashOtpCode(cleanEmail, params.purpose, code),
+    attempts: 0,
+    maxAttempts: OTP_MAX_ATTEMPTS,
+    expiresAt: now + OTP_TTL_MS,
+    consumedAt: null,
+    resendAfter: now + OTP_RESEND_COOLDOWN_MS,
+    createdAt: now,
+  };
+
+  // Persist OTP (invalidating previous unconsumed OTPs for same email+purpose)
+  localOtpStore.set(`${cleanEmail}:${params.purpose}`, rec);
+  const { client, configured } = getSupabaseServer();
+  if (configured && client) {
+    try {
+      await client
+        .from('auth_otps')
+        .update({ consumed_at: new Date(now).toISOString() })
+        .eq('email', cleanEmail)
+        .eq('purpose', params.purpose)
+        .is('consumed_at', null);
+      await client.from('auth_otps').insert({
+        id: rec.id,
+        email: rec.email,
+        purpose: rec.purpose,
+        code_hash: rec.codeHash,
+        attempts: 0,
+        max_attempts: rec.maxAttempts,
+        expires_at: new Date(rec.expiresAt).toISOString(),
+        resend_after: new Date(rec.resendAfter).toISOString(),
+        created_at: new Date(rec.createdAt).toISOString(),
+      });
+    } catch (err) {
+      console.warn('[Qalam Studio] Could not persist OTP in Supabase:', getErrorMessage(err));
+    }
+  }
+
+  const mail = buildOtpEmailContent(params.purpose, code, params.name);
+  const sent = await sendAuthEmail({ to: cleanEmail, ...mail });
+  if (!sent.ok) {
+    // Invalidate OTP that failed to deliver
+    rec.consumedAt = Date.now();
+    localOtpStore.set(`${cleanEmail}:${params.purpose}`, rec);
+    return {
+      ok: false,
+      status: 500,
+      notConfigured: sent.notConfigured,
+      error: sent.error || 'Could not deliver verification email.',
+    };
+  }
+  return { ok: true, resendCooldownSec: Math.ceil(OTP_RESEND_COOLDOWN_MS / 1000) };
+}
+
+async function verifyAndConsumeOtp(
+  email: string,
+  purpose: 'verify_email' | 'reset_password',
+  inputCode: string
+): Promise<{ ok: boolean; status?: number; error?: string; attemptsLeft?: number }> {
+  const cleanEmail = email.trim().toLowerCase();
+  const code = String(inputCode || '').replace(/\s+/g, '');
+  if (!/^\d{6}$/.test(code)) {
+    return { ok: false, status: 400, error: 'Please enter the 6-digit verification code.' };
+  }
+  const rec = await getLatestOtp(cleanEmail, purpose);
+  if (!rec || rec.consumedAt) {
+    return { ok: false, status: 400, error: 'No active code found. Please request a new verification code.' };
+  }
+  const now = Date.now();
+  if (now > rec.expiresAt) {
+    rec.consumedAt = now;
+    await persistOtpState(rec);
+    return { ok: false, status: 400, error: 'This code has expired (10-minute limit). Please request a new code.' };
+  }
+  if (rec.attempts >= rec.maxAttempts) {
+    rec.consumedAt = now;
+    await persistOtpState(rec);
+    return { ok: false, status: 429, error: 'Too many wrong attempts. This code is invalidated — please request a new code.' };
+  }
+  const expectedBuf = Buffer.from(rec.codeHash, 'hex');
+  const actualBuf = Buffer.from(hashOtpCode(cleanEmail, purpose, code), 'hex');
+  const matches = expectedBuf.length === actualBuf.length && crypto.timingSafeEqual(expectedBuf, actualBuf);
+  if (!matches) {
+    rec.attempts += 1;
+    const attemptsLeft = Math.max(0, rec.maxAttempts - rec.attempts);
+    if (attemptsLeft === 0) rec.consumedAt = now;
+    await persistOtpState(rec);
+    return {
+      ok: false,
+      status: attemptsLeft === 0 ? 429 : 400,
+      attemptsLeft,
+      error:
+        attemptsLeft === 0
+          ? 'Maximum 5 attempts reached. This code is now invalid — please request a new one.'
+          : `Incorrect code. ${attemptsLeft} attempt${attemptsLeft === 1 ? '' : 's'} remaining.`,
+    };
+  }
+  rec.consumedAt = now;
+  await persistOtpState(rec);
+  return { ok: true };
+}
+
+async function persistOtpState(rec: OtpRecord): Promise<void> {
+  localOtpStore.set(`${rec.email}:${rec.purpose}`, rec);
+  const { client, configured } = getSupabaseServer();
+  if (configured && client) {
+    try {
+      await client
+        .from('auth_otps')
+        .update({
+          attempts: rec.attempts,
+          consumed_at: rec.consumedAt ? new Date(rec.consumedAt).toISOString() : null,
+        })
+        .eq('id', rec.id);
+    } catch {
+      // memory updated above
+    }
+  }
+}
+
+async function revokeSessionJti(jti: string, expMs: number): Promise<void> {
+  if (!jti) return;
+  revokedSessionJtis.set(jti, expMs);
+  // prune expired entries opportunistically
+  const now = Date.now();
+  if (revokedSessionJtis.size > 2000) {
+    for (const [k, v] of revokedSessionJtis.entries()) {
+      if (v <= now) revokedSessionJtis.delete(k);
+    }
+  }
+  const { client, configured } = getSupabaseServer();
+  if (configured && client) {
+    try {
+      await client.from('revoked_sessions').upsert({
+        jti,
+        expires_at: new Date(expMs).toISOString(),
+        revoked_at: new Date(now).toISOString(),
+      }, { onConflict: 'jti' });
+    } catch {
+      // ignore if table not yet migrated
+    }
+  }
+}
+
+async function isSessionJtiRevoked(jti: string): Promise<boolean> {
+  if (!jti) return false;
+  if (revokedSessionJtis.has(jti)) return true;
+  const { client, configured } = getSupabaseServer();
+  if (configured && client) {
+    try {
+      const { data, error } = await client
+        .from('revoked_sessions')
+        .select('jti, expires_at')
+        .eq('jti', jti)
+        .maybeSingle();
+      if (!error && data) {
+        revokedSessionJtis.set(jti, Date.parse(String(data.expires_at)) || Date.now() + SESSION_TTL_MS);
+        return true;
+      }
+    } catch {
+      // ignore if table not yet migrated
+    }
+  }
+  return false;
+}
 
 // Keep Supabase as the primary durable backend store.
 // In-memory Maps serve strictly as a hot cache / temporary fallback when Supabase is unreachable.
@@ -201,11 +761,20 @@ function mapSupabaseRowToAuthAccount(row: Record<string, unknown>): AuthAccount 
   if (!email) return null;
   const createdTs = row.created_at ? Date.parse(String(row.created_at)) || Date.now() : Date.now();
   const updatedTs = row.updated_at ? Date.parse(String(row.updated_at)) || Date.now() : Date.now();
+  const hasExplicitVerifiedCol = Object.prototype.hasOwnProperty.call(row, 'email_verified');
+  const passwordHash = String(row.password_hash || '');
+  const emailVerified = hasExplicitVerifiedCol ? Boolean(row.email_verified) : false;
+  const authProviderRaw = String(row.auth_provider || 'password');
+  const authProvider: 'password' | 'google' | 'both' =
+    authProviderRaw === 'google' || authProviderRaw === 'both' ? authProviderRaw : 'password';
+  const legacyAccount = hasExplicitVerifiedCol
+    ? Boolean(row.legacy_account)
+    : Boolean(passwordHash && !emailVerified);
   return {
     id: String(row.id || `usr_${crypto.randomBytes(6).toString('hex')}`),
     email,
     name: String(row.name || email.split('@')[0]),
-    passwordHash: String(row.password_hash || ''),
+    passwordHash,
     planId: normalizePlanId(row.plan),
     country: String(row.country || 'Pakistan'),
     educationLevel: String(row.education_level || 'Undergraduate'),
@@ -218,6 +787,14 @@ function mapSupabaseRowToAuthAccount(row: Record<string, unknown>): AuthAccount 
     blockedTools: Array.isArray(row.blocked_tools)
       ? row.blocked_tools.map((x) => String(x)).filter((x) => PLAN_INCLUDED_TOOLS.pro.includes(x))
       : [],
+    emailVerified,
+    emailVerifiedAt: row.email_verified_at ? Date.parse(String(row.email_verified_at)) || null : null,
+    authProvider,
+    tokenVersion: Math.max(1, Number(row.token_version || 1)),
+    legacyAccount,
+    failedLoginCount: Math.max(0, Number(row.failed_login_count || 0)),
+    lockedUntil: row.locked_until ? Date.parse(String(row.locked_until)) || null : null,
+    lastLoginAt: row.last_login_at ? Date.parse(String(row.last_login_at)) || null : null,
     createdAt: createdTs,
     updatedAt: updatedTs,
   };
@@ -281,23 +858,28 @@ async function savePayoutSettingsToSupabase(settings: PayoutSettings): Promise<b
 }
 
 async function loadAdminHashFromSupabase(): Promise<string | null> {
-  const val = await loadAppSettingFromSupabase<{ passwordHash?: string }>('admin_credentials');
+  const val = await loadAppSettingFromSupabase<{ passwordHash?: string; tokenVersion?: number }>('admin_credentials');
   if (val && typeof val.passwordHash === 'string' && val.passwordHash) {
     claimedAdminPasswordHash = val.passwordHash;
+  }
+  if (val && typeof val.tokenVersion === 'number' && val.tokenVersion >= 1) {
+    claimedAdminTokenVersion = val.tokenVersion;
   }
   return claimedAdminPasswordHash;
 }
 
-async function saveAdminHashToSupabase(hash: string): Promise<boolean> {
+async function saveAdminHashToSupabase(hash: string, bumpTokenVersion = false): Promise<boolean> {
   claimedAdminPasswordHash = hash;
+  if (bumpTokenVersion) claimedAdminTokenVersion += 1;
   return saveAppSettingToSupabase('admin_credentials', {
     email: ADMIN_EMAIL,
     passwordHash: hash,
+    tokenVersion: claimedAdminTokenVersion,
     updatedAt: new Date().toISOString(),
   });
 }
 
-async function loadAuthAccountFromSupabase(email: string): Promise<AuthAccount | null> {
+async function loadAuthAccountWithMeta(email: string): Promise<{ acct: AuthAccount | null; dbVerified: boolean }> {
   const cleanEmail = email.trim().toLowerCase();
   const { client, configured } = getSupabaseServer();
   if (configured && client) {
@@ -307,33 +889,45 @@ async function loadAuthAccountFromSupabase(email: string): Promise<AuthAccount |
         .select('*')
         .eq('email', cleanEmail)
         .maybeSingle();
-      if (!error && data) {
-        const mapped = mapSupabaseRowToAuthAccount(data as Record<string, unknown>);
-        if (mapped) {
-          const existingMem = authAccounts.get(cleanEmail);
-          // Preserve cached passwordHash only if Supabase row hasn't run migration yet
-          if (!mapped.passwordHash && existingMem?.passwordHash) {
-            mapped.passwordHash = existingMem.passwordHash;
+      if (!error) {
+        authAccountsFetchedAt.set(cleanEmail, Date.now());
+        if (data) {
+          const mapped = mapSupabaseRowToAuthAccount(data as Record<string, unknown>);
+          if (mapped) {
+            const existingMem = authAccounts.get(cleanEmail);
+            // Preserve cached passwordHash only if Supabase row hasn't run migration yet
+            if (!mapped.passwordHash && existingMem?.passwordHash) {
+              mapped.passwordHash = existingMem.passwordHash;
+            }
+            authAccounts.set(cleanEmail, mapped);
+            return { acct: mapped, dbVerified: true };
           }
-          authAccounts.set(cleanEmail, mapped);
-          return mapped;
         }
+        return { acct: authAccounts.get(cleanEmail) || null, dbVerified: true };
       }
-    } catch {
-      // fallback cleanly to memory cache below
+      console.warn('[Qalam Studio] Supabase user lookup failed:', error.message);
+    } catch (err) {
+      console.warn('[Qalam Studio] Supabase unreachable while loading user:', getErrorMessage(err));
     }
   }
-  return authAccounts.get(cleanEmail) || null;
+  return { acct: authAccounts.get(cleanEmail) || null, dbVerified: false };
 }
 
-async function saveAuthAccountToSupabase(acct: AuthAccount): Promise<boolean> {
-  authAccounts.set(acct.email.toLowerCase(), acct);
+async function loadAuthAccountFromSupabase(email: string): Promise<AuthAccount | null> {
+  const { acct } = await loadAuthAccountWithMeta(email);
+  return acct;
+}
+
+async function saveAuthAccountToSupabase(acct: AuthAccount): Promise<{ ok: boolean; duplicate?: boolean; error?: string }> {
+  const normEmail = acct.email.trim().toLowerCase();
+  acct.email = normEmail;
+  authAccounts.set(normEmail, acct);
   const { client, configured } = getSupabaseServer();
-  if (!configured || !client) return false;
+  if (!configured || !client) return { ok: false, error: 'Supabase not configured.' };
   const fullPayload = {
     id: acct.id,
     name: acct.name,
-    email: acct.email.toLowerCase(),
+    email: normEmail,
     plan: planLabel(acct.planId),
     country: acct.country,
     education_level: acct.educationLevel,
@@ -343,43 +937,199 @@ async function saveAuthAccountToSupabase(acct: AuthAccount): Promise<boolean> {
     access_status: acct.accessStatus,
     tool_overrides: acct.toolOverrides,
     blocked_tools: acct.blockedTools,
+    email_verified: acct.emailVerified,
+    email_verified_at: acct.emailVerifiedAt ? new Date(acct.emailVerifiedAt).toISOString() : null,
+    auth_provider: acct.authProvider,
+    token_version: acct.tokenVersion || 1,
+    legacy_account: Boolean(acct.legacyAccount),
+    failed_login_count: acct.failedLoginCount || 0,
+    locked_until: acct.lockedUntil ? new Date(acct.lockedUntil).toISOString() : null,
+    last_login_at: acct.lastLoginAt ? new Date(acct.lastLoginAt).toISOString() : null,
     updated_at: new Date().toISOString(),
   };
   try {
     let { error } = await client.from('users').upsert(fullPayload, { onConflict: 'email' });
     if (error && isMissingColumnError(error)) {
-      console.warn('[Qalam Studio] Run updated supabase-schema.sql to enable full user auth persistence columns.');
-      const legacyPayload = {
+      console.warn('[Qalam Studio] Run updated supabase-schema.sql to enable full user auth/verification columns.');
+      const corePayload = {
         id: acct.id,
         name: acct.name,
-        email: acct.email.toLowerCase(),
+        email: normEmail,
         plan: planLabel(acct.planId),
         country: acct.country,
         education_level: acct.educationLevel,
         institution: acct.institution,
+        payment_method: acct.paymentMethod,
+        password_hash: acct.passwordHash,
+        access_status: acct.accessStatus,
+        tool_overrides: acct.toolOverrides,
+        blocked_tools: acct.blockedTools,
         updated_at: new Date().toISOString(),
       };
-      ({ error } = await client.from('users').upsert(legacyPayload, { onConflict: 'email' }));
+      ({ error } = await client.from('users').upsert(corePayload, { onConflict: 'email' }));
+      if (error && isMissingColumnError(error)) {
+        const legacyPayload = {
+          id: acct.id,
+          name: acct.name,
+          email: normEmail,
+          plan: planLabel(acct.planId),
+          country: acct.country,
+          education_level: acct.educationLevel,
+          institution: acct.institution,
+          updated_at: new Date().toISOString(),
+        };
+        ({ error } = await client.from('users').upsert(legacyPayload, { onConflict: 'email' }));
+      }
     }
     if (error) {
+      const isDup = String(error.code || '') === '23505' || /duplicate key|unique constraint/i.test(error.message || '');
       console.warn('[Qalam Studio] Failed to save user to Supabase:', error.message);
-      return false;
+      return { ok: false, duplicate: isDup, error: error.message };
     }
-    return true;
+    return { ok: true };
   } catch (err) {
-    console.warn('[Qalam Studio] Supabase unreachable while saving user:', getErrorMessage(err));
-    return false;
+    const msg = getErrorMessage(err);
+    console.warn('[Qalam Studio] Supabase unreachable while saving user:', msg);
+    return { ok: false, error: msg };
+  }
+}
+
+async function deduplicateSupabaseUsers(): Promise<{
+  checked: number;
+  duplicateGroups: number;
+  mergedEmails: Array<{ email: string; keptId: string; keptPlan: string; removedIds: string[] }>;
+  error?: string;
+}> {
+  const { client, configured } = getSupabaseServer();
+  if (!configured || !client) {
+    return { checked: 0, duplicateGroups: 0, mergedEmails: [], error: 'Supabase not configured.' };
+  }
+  try {
+    const { data, error } = await client.from('users').select('*').order('created_at', { ascending: true }).limit(2000);
+    if (error) {
+      return { checked: 0, duplicateGroups: 0, mergedEmails: [], error: error.message };
+    }
+    const rows = (data || []) as Array<Record<string, unknown>>;
+    const groups = new Map<string, Array<Record<string, unknown>>>();
+    for (const r of rows) {
+      const em = String(r.email || '').trim().toLowerCase();
+      if (!em) continue;
+      if (!groups.has(em)) groups.set(em, []);
+      groups.get(em)!.push(r);
+    }
+    const planRank = (p: unknown) => {
+      const id = normalizePlanId(p);
+      return id === 'pro' ? 4 : id === 'research' ? 3 : id === 'student' ? 2 : 1;
+    };
+    const mergedEmails: Array<{ email: string; keptId: string; keptPlan: string; removedIds: string[] }> = [];
+    for (const [em, list] of groups.entries()) {
+      if (list.length <= 1) continue;
+      const sorted = [...list].sort((a, b) => {
+        const pd = planRank(b.plan) - planRank(a.plan);
+        if (pd !== 0) return pd;
+        const vd = Number(Boolean(b.email_verified)) - Number(Boolean(a.email_verified));
+        if (vd !== 0) return vd;
+        const hd = Number(Boolean(b.password_hash)) - Number(Boolean(a.password_hash));
+        if (hd !== 0) return hd;
+        return (Date.parse(String(a.created_at || '')) || 0) - (Date.parse(String(b.created_at || '')) || 0);
+      });
+      const winner = sorted[0];
+      const losers = sorted.slice(1);
+      const overrideSet = new Set<string>();
+      const blockedSet = new Set<string>();
+      for (const item of sorted) {
+        if (Array.isArray(item.tool_overrides)) item.tool_overrides.forEach((t) => overrideSet.add(String(t)));
+        if (Array.isArray(item.blocked_tools)) item.blocked_tools.forEach((t) => blockedSet.add(String(t)));
+      }
+      const winnerPlan = planLabel(normalizePlanId(winner.plan));
+      const winnerId = String(winner.id);
+      const winnerHash = String(winner.password_hash || '') || String(losers.find((l) => l.password_hash)?.password_hash || '');
+      const anyVerified = sorted.some((x) => Boolean(x.email_verified));
+      await client
+        .from('users')
+        .update({
+          email: em,
+          plan: winnerPlan,
+          password_hash: winnerHash,
+          email_verified: anyVerified,
+          tool_overrides: [...overrideSet],
+          blocked_tools: [...blockedSet],
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', winnerId);
+      const removedIds: string[] = [];
+      for (const loser of losers) {
+        const lid = String(loser.id || '');
+        if (!lid || lid === winnerId) continue;
+        await client.from('users').delete().eq('id', lid);
+        removedIds.push(lid);
+      }
+      mergedEmails.push({ email: em, keptId: winnerId, keptPlan: winnerPlan, removedIds });
+    }
+    return { checked: rows.length, duplicateGroups: mergedEmails.length, mergedEmails };
+  } catch (err) {
+    return { checked: 0, duplicateGroups: 0, mergedEmails: [], error: getErrorMessage(err) };
   }
 }
 
 async function hydrateServerStateFromSupabase(): Promise<void> {
-  const { configured } = getSupabaseServer();
-  if (!configured) {
+  const { client, configured } = getSupabaseServer();
+  if (!configured || !client) {
     console.warn('[Qalam Studio] SUPABASE_URL / SUPABASE_ANON_KEY not set. Accounts will use temporary memory only until configured.');
     return;
   }
   try {
-    await Promise.all([loadPayoutSettingsFromSupabase(), loadAdminHashFromSupabase()]);
+    const [, , usersRes, paymentsRes] = await Promise.all([
+      loadPayoutSettingsFromSupabase(),
+      loadAdminHashFromSupabase(),
+      client.from('users').select('*').order('updated_at', { ascending: false }).limit(500),
+      client.from('payments').select('*').order('created_at', { ascending: false }).limit(500),
+    ]);
+    if (!usersRes.error && Array.isArray(usersRes.data)) {
+      const now = Date.now();
+      for (const row of usersRes.data) {
+        const mapped = mapSupabaseRowToAuthAccount(row as Record<string, unknown>);
+        if (mapped) {
+          authAccounts.set(mapped.email, mapped);
+          authAccountsFetchedAt.set(mapped.email, now);
+        }
+      }
+      console.log(`[Qalam Studio] Hydrated ${usersRes.data.length} user(s) from Supabase.`);
+    } else if (usersRes.error) {
+      console.warn('[Qalam Studio] Could not preload users from Supabase:', usersRes.error.message);
+    }
+    if (!paymentsRes.error && Array.isArray(paymentsRes.data)) {
+      for (const p of paymentsRes.data as Array<Record<string, unknown>>) {
+        const id = String(p.id || '').trim();
+        if (!id) continue;
+        localPayments.set(id, {
+          id,
+          user_email: String(p.user_email || '').toLowerCase(),
+          user_name: String(p.user_name || ''),
+          plan_name: String(p.plan_name || 'Student'),
+          plan_id: (() => {
+            const np = normalizePlanId(p.plan_id || p.plan_name);
+            return np === 'free' ? 'student' : np;
+          })(),
+          tid: String(p.tid || ''),
+          sender_number: String(p.sender_number || ''),
+          status: (() => {
+            const rs = String(p.status || 'Pending').toLowerCase();
+            return rs === 'approved' ? 'Approved' : rs === 'rejected' ? 'Rejected' : 'Pending';
+          })(),
+          country: String(p.country || 'Pakistan'),
+          payment_method: String(p.payment_method || ''),
+          amount_display: String(p.amount_display || ''),
+          admin_note: String(p.admin_note || ''),
+          receipt_image: p.receipt_image ? String(p.receipt_image) : undefined,
+          created_at: String(p.created_at || new Date().toISOString()),
+          updated_at: String(p.updated_at || new Date().toISOString()),
+        });
+      }
+      console.log(`[Qalam Studio] Hydrated ${paymentsRes.data.length} payment record(s) from Supabase.`);
+    } else if (paymentsRes.error) {
+      console.warn('[Qalam Studio] Could not preload payments from Supabase:', paymentsRes.error.message);
+    }
   } catch (err) {
     console.warn('[Qalam Studio] Initial Supabase hydration skipped:', getErrorMessage(err));
   }
@@ -436,20 +1186,26 @@ function clearAuthFailure(key: string): void {
   loginFailBuckets.delete(key);
 }
 
-function signSessionToken(payload: { uid: string; email: string; isAdmin: boolean }): string {
+function signSessionToken(payload: { uid: string; email: string; isAdmin: boolean; tokenVersion?: number }): string {
+  const jti = crypto.randomBytes(16).toString('hex');
+  const exp = Date.now() + SESSION_TTL_MS;
   const body = Buffer.from(
     JSON.stringify({
+      jti,
       uid: payload.uid,
       email: payload.email.toLowerCase(),
       isAdmin: payload.isAdmin,
-      exp: Date.now() + SESSION_TTL_MS,
+      tv: Math.max(1, payload.tokenVersion || 1),
+      exp,
     })
   ).toString('base64url');
   const sig = crypto.createHmac('sha256', SESSION_SECRET).update(body).digest('base64url');
   return `qs.${body}.${sig}`;
 }
 
-function verifySessionToken(token: string): { uid: string; email: string; isAdmin: boolean } | null {
+function verifySessionToken(
+  token: string
+): { jti: string; uid: string; email: string; isAdmin: boolean; tv: number; exp: number } | null {
   if (!token.startsWith('qs.')) return null;
   const parts = token.split('.');
   if (parts.length !== 3) return null;
@@ -460,13 +1216,22 @@ function verifySessionToken(token: string): { uid: string; email: string; isAdmi
   if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
   try {
     const parsed = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as {
+      jti?: string;
       uid?: string;
       email?: string;
       isAdmin?: boolean;
+      tv?: number;
       exp?: number;
     };
     if (!parsed.uid || !parsed.email || !parsed.exp || Date.now() > parsed.exp) return null;
-    return { uid: parsed.uid, email: parsed.email.toLowerCase(), isAdmin: Boolean(parsed.isAdmin) };
+    return {
+      jti: String(parsed.jti || ''),
+      uid: parsed.uid,
+      email: parsed.email.toLowerCase(),
+      isAdmin: Boolean(parsed.isAdmin),
+      tv: Math.max(1, Number(parsed.tv || 1)),
+      exp: parsed.exp,
+    };
   } catch {
     return null;
   }
@@ -497,7 +1262,7 @@ function resolveAccountAllowedTools(acct: AuthAccount | null, isAdmin: boolean):
   return [...allowed];
 }
 
-function toSafeUserDto(acct: AuthAccount) {
+function toSafeUserDto(acct: AuthAccount, extra?: { lectureCount?: number; paymentStatus?: string; paymentAmount?: string }) {
   return {
     id: acct.id,
     email: acct.email,
@@ -509,11 +1274,39 @@ function toSafeUserDto(acct: AuthAccount) {
     institution: acct.institution,
     paymentMethod: acct.paymentMethod,
     accessStatus: acct.accessStatus,
+    emailVerified: Boolean(acct.emailVerified),
+    emailVerifiedAt: acct.emailVerifiedAt,
+    authProvider: acct.authProvider || 'password',
+    legacyAccount: Boolean(acct.legacyAccount),
+    hasPassword: Boolean(acct.passwordHash),
     toolOverrides: acct.toolOverrides,
     blockedTools: acct.blockedTools,
     allowedTools: resolveAccountAllowedTools(acct, false),
     isAdmin: false,
+    createdAt: acct.createdAt,
+    lastLoginAt: acct.lastLoginAt,
     updatedAt: acct.updatedAt,
+    ...(extra || {}),
+  };
+}
+
+function makeAdminUserDto() {
+  return {
+    id: 'admin_primary',
+    email: ADMIN_EMAIL,
+    name: 'Engr. Subhan (Admin)',
+    planId: 'pro',
+    planLabel: 'Pro',
+    country: 'Pakistan',
+    educationLevel: 'Educator / Faculty',
+    institution: 'Qalam Studio Admin',
+    paymentMethod: 'Bank Transfer',
+    accessStatus: 'active',
+    emailVerified: true,
+    authProvider: 'password',
+    hasPassword: true,
+    allowedTools: [...PLAN_INCLUDED_TOOLS.pro],
+    isAdmin: true,
   };
 }
 
@@ -523,12 +1316,23 @@ function parseFirestoreStringArray(field: unknown): string[] {
   return arr.map((v) => v?.stringValue).filter((s): s is string => typeof s === 'string');
 }
 
+function extractBearerOrCookieToken(req: express.Request): { token: string; source: 'bearer' | 'cookie' | 'none' } {
+  const authHeader = String(req.headers.authorization || '');
+  if (authHeader.startsWith('Bearer ')) {
+    const t = authHeader.slice(7).trim();
+    if (t) return { token: t, source: 'bearer' };
+  }
+  const cookieToken = typeof req.cookies?.[OAUTH_SESSION_COOKIE_NAME] === 'string' ? req.cookies[OAUTH_SESSION_COOKIE_NAME].trim() : '';
+  if (cookieToken) return { token: cookieToken, source: 'cookie' };
+  return { token: '', source: 'none' };
+}
+
 async function verifyCallerEntitlement(req: express.Request): Promise<
   | { ok: true; ctx: VerifiedEntitlementContext }
   | { ok: false; status: number; error: string }
 > {
-  const authHeader = String(req.headers.authorization || '');
-  if (!authHeader.startsWith('Bearer ')) {
+  const { token } = extractBearerOrCookieToken(req);
+  if (!token) {
     return {
       ok: true,
       ctx: {
@@ -541,18 +1345,20 @@ async function verifyCallerEntitlement(req: express.Request): Promise<
     };
   }
 
-  const token = authHeader.slice(7).trim();
-  if (!token) {
-    return { ok: false, status: 401, error: 'Invalid authentication token.' };
-  }
-
   // 1. Check server-signed Qalam Studio session token
   if (token.startsWith('qs.')) {
     const verified = verifySessionToken(token);
     if (!verified) {
       return { ok: false, status: 401, error: 'Session expired or invalid. Please sign in again.' };
     }
+    if (verified.jti && (await isSessionJtiRevoked(verified.jti))) {
+      return { ok: false, status: 401, error: 'This session has been signed out. Please sign in again.' };
+    }
     if (verified.isAdmin && verified.email === ADMIN_EMAIL) {
+      await loadAdminHashFromSupabase();
+      if (verified.tv < claimedAdminTokenVersion) {
+        return { ok: false, status: 401, error: 'Admin session expired after password change. Please sign in again.' };
+      }
       return {
         ok: true,
         ctx: {
@@ -566,8 +1372,19 @@ async function verifyCallerEntitlement(req: express.Request): Promise<
         },
       };
     }
-    const acct = authAccounts.get(verified.email) || null;
-    if (acct && acct.accessStatus === 'suspended') {
+    let acct = authAccounts.get(verified.email) || null;
+    const fetchedAt = authAccountsFetchedAt.get(verified.email) || 0;
+    if (!acct || Date.now() - fetchedAt > AUTH_CACHE_TTL_MS) {
+      const loaded = await loadAuthAccountWithMeta(verified.email);
+      acct = loaded.acct;
+    }
+    if (!acct) {
+      return { ok: false, status: 401, error: 'Account no longer exists. Please sign in again.' };
+    }
+    if (verified.tv < (acct.tokenVersion || 1)) {
+      return { ok: false, status: 401, error: 'Your session expired after a password or security update. Please sign in again.' };
+    }
+    if (acct.accessStatus === 'suspended') {
       return { ok: false, status: 403, error: 'Your account access has been suspended by Admin.' };
     }
     const allowed = resolveAccountAllowedTools(acct, false);
@@ -575,11 +1392,11 @@ async function verifyCallerEntitlement(req: express.Request): Promise<
       ok: true,
       ctx: {
         authenticated: true,
-        uid: acct?.id || verified.uid,
+        uid: acct.id || verified.uid,
         email: verified.email,
         isAdmin: false,
-        planId: acct?.planId || 'free',
-        accessStatus: acct?.accessStatus || 'active',
+        planId: acct.planId || 'free',
+        accessStatus: acct.accessStatus || 'active',
         allowedTools: new Set(allowed),
       },
     };
@@ -974,6 +1791,7 @@ function extractGroundingCitations(response: unknown): { title: string; uri: str
 
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
 
   app.use((req, res, next) => {
     const origin = String(req.headers.origin || '');
@@ -1004,6 +1822,7 @@ async function startServer() {
     next();
   });
 
+  app.use(cookieParser());
   app.use(express.json({ limit: '45mb' }));
 
   app.get('/api/health', (_req, res) => {
@@ -1030,19 +1849,28 @@ async function startServer() {
   });
 
   // =========================================================================
-  // AUTH, ACCOUNTS, PUBLIC PAYOUT DETAILS & ADMIN SECURITY CONSOLE
+  // AUTH, EMAIL VERIFICATION OTP, PASSWORD RESET, GOOGLE OAUTH & ADMIN CONSOLE
   // =========================================================================
   app.get('/api/auth/status', async (_req, res) => {
     await loadAdminHashFromSupabase();
+    const emailSvc = getEmailServiceStatus();
     res.json({
       adminConfigured: isAdminConfigured(),
       adminEnvLocked: Boolean((process.env.ADMIN_PASSCODE || '').trim()),
       adminEmail: ADMIN_EMAIL,
       supabaseConfigured: getSupabaseServer().configured,
+      emailServiceConfigured: emailSvc.configured,
+      emailProvider: emailSvc.provider,
+      googleOAuthConfigured: isGoogleOAuthConfigured(),
     });
   });
 
   app.post('/api/auth/admin-claim', async (req, res) => {
+    const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'local');
+    if (!checkRateLimit(`adm_claim:${ip}`)) {
+      res.status(429).json({ error: 'Too many attempts. Please wait a few minutes.' });
+      return;
+    }
     await loadAdminHashFromSupabase();
     if (isAdminConfigured()) {
       res.status(409).json({
@@ -1053,45 +1881,30 @@ async function startServer() {
     const email = String((req.body ?? {}).email || '').trim().toLowerCase();
     const password = String((req.body ?? {}).password || '');
     if (email !== ADMIN_EMAIL) {
+      recordAuthFailure(`adm_claim:${ip}`);
       res.status(403).json({ error: `Admin setup is restricted to ${ADMIN_EMAIL}.` });
       return;
     }
-    if (password.length < 8) {
-      res.status(400).json({ error: 'Choose an admin password of at least 8 characters.' });
+    const pwCheck = validatePasswordStrength(password, email);
+    if (!pwCheck.ok) {
+      res.status(400).json({ error: pwCheck.error || 'Choose a stronger admin password.' });
       return;
     }
     const hash = hashPassword(password);
-    await saveAdminHashToSupabase(hash);
-    const token = signSessionToken({ uid: 'admin_primary', email: ADMIN_EMAIL, isAdmin: true });
-    res.json({
-      ok: true,
-      token,
-      user: {
-        id: 'admin_primary',
-        email: ADMIN_EMAIL,
-        name: 'Engr. Subhan (Admin)',
-        planId: 'pro',
-        planLabel: 'Pro',
-        country: 'Pakistan',
-        educationLevel: 'Educator / Faculty',
-        institution: 'Qalam Studio Admin',
-        paymentMethod: 'Bank Transfer',
-        accessStatus: 'active',
-        allowedTools: [...PLAN_INCLUDED_TOOLS.pro],
-        isAdmin: true,
-      },
-    });
+    await saveAdminHashToSupabase(hash, true);
+    const token = signSessionToken({ uid: 'admin_primary', email: ADMIN_EMAIL, isAdmin: true, tokenVersion: claimedAdminTokenVersion });
+    res.json({ ok: true, token, user: makeAdminUserDto() });
   });
 
   app.post('/api/auth/register', async (req, res) => {
     const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'local');
     if (!checkRateLimit(`reg:${ip}`)) {
-      res.status(429).json({ error: 'Too many attempts. Please wait a few minutes.' });
+      res.status(429).json({ error: 'Too many registration attempts. Please wait a few minutes.' });
       return;
     }
     const body = (req.body ?? {}) as Record<string, unknown>;
     const name = String(body.name || '').trim().slice(0, 120);
-    const email = String(body.email || '').trim().toLowerCase().slice(0, 160);
+    const emailCheck = validateEmailStrict(String(body.email || ''));
     const password = String(body.password || '');
     const country = String(body.country || 'Pakistan').trim().slice(0, 80);
     const educationLevel = String(body.educationLevel || 'Undergraduate').trim().slice(0, 80);
@@ -1099,36 +1912,71 @@ async function startServer() {
     const paymentMethod = String(body.paymentMethod || '').trim().slice(0, 80);
 
     if (!name || name.length < 2) {
-      res.status(400).json({ error: 'Please enter your full name.' });
+      res.status(400).json({ error: 'Please enter your full name (at least 2 characters).' });
       return;
     }
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-      res.status(400).json({ error: 'Please enter a valid email address.' });
+    if (!emailCheck.ok) {
+      res.status(400).json({ error: emailCheck.error || 'Please enter a valid email address.' });
       return;
     }
+    const email = emailCheck.email;
     if (email === ADMIN_EMAIL) {
       res.status(403).json({ error: 'This email is reserved for Admin login. Switch to Sign In.' });
       return;
     }
-    if (password.length < 6) {
-      res.status(400).json({ error: 'Password must be at least 6 characters.' });
+    const pwCheck = validatePasswordStrength(password, email);
+    if (!pwCheck.ok) {
+      res.status(400).json({ error: pwCheck.error });
       return;
     }
+
     const existingAcct = await loadAuthAccountFromSupabase(email);
     if (existingAcct && existingAcct.passwordHash) {
-      res.status(409).json({ error: 'An account with this email already exists. Please Sign In.' });
+      if (!existingAcct.emailVerified) {
+        res.status(409).json({
+          error: 'An account with this email is already registered and waiting for email verification. Please verify your email or use Resend Code / Forgot Password.',
+          alreadyExists: true,
+          requiresVerification: true,
+          email,
+        });
+        return;
+      }
+      res.status(409).json({
+        error: 'An account with this email already exists. Please Sign In or use Forgot Password to reset your password.',
+        alreadyExists: true,
+      });
+      return;
+    }
+    if (existingAcct && existingAcct.authProvider === 'google') {
+      res.status(409).json({
+        error: 'This email is already linked to a Google account. Please use Continue with Google or Forgot Password to set a password.',
+        alreadyExists: true,
+      });
+      return;
+    }
+
+    // Fail honestly BEFORE creating an unverified dead row if email delivery is not configured
+    const otpRl = checkOtpSendRateLimit(ip, email);
+    if (!otpRl.ok) {
+      res.status(429).json({ error: otpRl.error });
+      return;
+    }
+    if (!getEmailServiceStatus().configured) {
+      res.status(500).json({
+        error: 'Email verification is required to create an account, but email delivery is not configured on the server yet. Please contact the administrator or use Continue with Google if enabled.',
+        emailServiceMissing: true,
+      });
       return;
     }
 
     const now = Date.now();
-    // Preserve plan & overrides if Admin already pre-approved this email in Supabase
-    const initialPlan: 'free' | 'student' | 'research' | 'pro' = existingAcct?.planId || 'free';
+    // Preserve plan & overrides if Admin already pre-approved this email without a password
     const acct: AuthAccount = {
       id: existingAcct?.id || `usr_${crypto.randomBytes(6).toString('hex')}`,
       email,
       name,
       passwordHash: hashPassword(password),
-      planId: initialPlan,
+      planId: existingAcct?.planId || 'free',
       country,
       educationLevel,
       institution,
@@ -1136,13 +1984,144 @@ async function startServer() {
       accessStatus: existingAcct?.accessStatus || 'active',
       toolOverrides: existingAcct?.toolOverrides || [],
       blockedTools: existingAcct?.blockedTools || [],
+      emailVerified: false,
+      emailVerifiedAt: null,
+      authProvider: 'password',
+      tokenVersion: existingAcct?.tokenVersion || 1,
+      legacyAccount: false,
+      failedLoginCount: 0,
+      lockedUntil: null,
+      lastLoginAt: null,
       createdAt: existingAcct?.createdAt || now,
       updatedAt: now,
     };
-    await saveAuthAccountToSupabase(acct);
 
-    const token = signSessionToken({ uid: acct.id, email: acct.email, isAdmin: false });
+    const saved = await saveAuthAccountToSupabase(acct);
+    if (saved.duplicate) {
+      res.status(409).json({
+        error: 'An account with this email already exists. Please Sign In or reset your password.',
+        alreadyExists: true,
+      });
+      return;
+    }
+
+    const otpRes = await issueAndSendOtp({ email, purpose: 'verify_email', name, enforceCooldown: false });
+    if (!otpRes.ok) {
+      res.status(otpRes.status || 500).json({ error: otpRes.error || 'Could not send verification email.' });
+      return;
+    }
+
+    // NEVER return a session token before email verification!
+    res.json({
+      ok: true,
+      requiresVerification: true,
+      email,
+      resendCooldownSec: otpRes.resendCooldownSec || 60,
+      message: `We sent a 6-digit verification code to ${email}. Enter it within 10 minutes to activate your account.`,
+    });
+  });
+
+  app.post('/api/auth/verify-email', async (req, res) => {
+    const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'local');
+    if (!checkRateLimit(`verify:${ip}`)) {
+      res.status(429).json({ error: 'Too many verification attempts. Please wait a few minutes.' });
+      return;
+    }
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const email = String(body.email || '').trim().toLowerCase().slice(0, 160);
+    const code = String(body.code || '').trim();
+    if (!email || !code) {
+      res.status(400).json({ error: 'Email and 6-digit verification code are required.' });
+      return;
+    }
+    const acct = await loadAuthAccountFromSupabase(email);
+    if (!acct) {
+      recordAuthFailure(`verify:${ip}`);
+      res.status(404).json({ error: 'Account not found. Please create an account first.' });
+      return;
+    }
+    if (acct.accessStatus === 'suspended') {
+      res.status(403).json({ error: 'Your account has been suspended by Admin.' });
+      return;
+    }
+    const check = await verifyAndConsumeOtp(email, 'verify_email', code);
+    if (!check.ok) {
+      recordAuthFailure(`verify:${ip}`);
+      res.status(check.status || 400).json({ error: check.error, attemptsLeft: check.attemptsLeft });
+      return;
+    }
+    clearAuthFailure(`verify:${ip}`);
+    acct.emailVerified = true;
+    acct.emailVerifiedAt = Date.now();
+    acct.legacyAccount = false;
+    acct.failedLoginCount = 0;
+    acct.lockedUntil = null;
+    acct.lastLoginAt = Date.now();
+    acct.updatedAt = Date.now();
+    await saveAuthAccountToSupabase(acct);
+    authAccountsFetchedAt.set(email, Date.now());
+
+    const token = signSessionToken({ uid: acct.id, email: acct.email, isAdmin: false, tokenVersion: acct.tokenVersion });
     res.json({ ok: true, token, user: toSafeUserDto(acct) });
+  });
+
+  app.post('/api/auth/resend-otp', async (req, res) => {
+    const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'local');
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const emailCheck = validateEmailStrict(String(body.email || ''));
+    const purpose: 'verify_email' | 'reset_password' =
+      String(body.purpose || 'verify_email') === 'reset_password' ? 'reset_password' : 'verify_email';
+    if (!emailCheck.ok) {
+      res.status(400).json({ error: emailCheck.error || 'Please enter a valid email address.' });
+      return;
+    }
+    const email = emailCheck.email;
+    const rl = checkOtpSendRateLimit(ip, email);
+    if (!rl.ok) {
+      res.status(429).json({ error: rl.error });
+      return;
+    }
+    if (!getEmailServiceStatus().configured) {
+      res.status(500).json({
+        error: 'Email delivery service is not configured on the server yet. Please contact the administrator.',
+        emailServiceMissing: true,
+      });
+      return;
+    }
+
+    if (purpose === 'reset_password') {
+      // Anti-enumeration: always respond generically even if account doesn't exist
+      const acct = email === ADMIN_EMAIL ? { name: 'Admin' } : await loadAuthAccountFromSupabase(email);
+      if (acct) {
+        const otpRes = await issueAndSendOtp({ email, purpose: 'reset_password', name: acct.name, enforceCooldown: true });
+        if (!otpRes.ok && otpRes.status === 429) {
+          res.status(429).json({ error: otpRes.error, resendCooldownSec: otpRes.resendCooldownSec });
+          return;
+        }
+      }
+      res.json({
+        ok: true,
+        resendCooldownSec: 60,
+        message: 'If an account exists for that email, a new 6-digit password reset code has been sent.',
+      });
+      return;
+    }
+
+    const acct = await loadAuthAccountFromSupabase(email);
+    if (!acct) {
+      res.status(404).json({ error: 'No pending account found for this email.' });
+      return;
+    }
+    if (acct.emailVerified) {
+      res.status(400).json({ error: 'This email is already verified. Please Sign In.' });
+      return;
+    }
+    const otpRes = await issueAndSendOtp({ email, purpose: 'verify_email', name: acct.name, enforceCooldown: true });
+    if (!otpRes.ok) {
+      res.status(otpRes.status || 500).json({ error: otpRes.error, resendCooldownSec: otpRes.resendCooldownSec });
+      return;
+    }
+    res.json({ ok: true, resendCooldownSec: otpRes.resendCooldownSec || 60, message: `New verification code sent to ${email}.` });
   });
 
   app.post('/api/auth/login', async (req, res) => {
@@ -1152,7 +2131,7 @@ async function startServer() {
     const password = String(body.password || '');
     const rlKey = `login:${ip}:${email}`;
     if (!checkRateLimit(rlKey)) {
-      res.status(429).json({ error: 'Too many failed attempts. Try again in 10 minutes.' });
+      res.status(429).json({ error: 'Too many failed attempts. Please try again in 10 minutes.' });
       return;
     }
 
@@ -1178,32 +2157,43 @@ async function startServer() {
         return;
       }
       clearAuthFailure(rlKey);
-      const token = signSessionToken({ uid: 'admin_primary', email: ADMIN_EMAIL, isAdmin: true });
-      res.json({
-        ok: true,
-        token,
-        user: {
-          id: 'admin_primary',
-          email: ADMIN_EMAIL,
-          name: 'Engr. Subhan (Admin)',
-          planId: 'pro',
-          planLabel: 'Pro',
-          country: 'Pakistan',
-          educationLevel: 'Educator / Faculty',
-          institution: 'Qalam Studio Admin',
-          paymentMethod: 'Bank Transfer',
-          accessStatus: 'active',
-          allowedTools: [...PLAN_INCLUDED_TOOLS.pro],
-          isAdmin: true,
-        },
-      });
+      const token = signSessionToken({ uid: 'admin_primary', email: ADMIN_EMAIL, isAdmin: true, tokenVersion: claimedAdminTokenVersion });
+      res.json({ ok: true, token, user: makeAdminUserDto() });
       return;
     }
 
     const acct = await loadAuthAccountFromSupabase(email);
-    if (!acct || !acct.passwordHash || !verifyPassword(password, acct.passwordHash)) {
+    if (!acct) {
       recordAuthFailure(rlKey);
       res.status(401).json({ error: 'Invalid email or password.' });
+      return;
+    }
+    if (acct.lockedUntil && acct.lockedUntil > Date.now()) {
+      const mins = Math.max(1, Math.ceil((acct.lockedUntil - Date.now()) / 60000));
+      res.status(429).json({ error: `Account temporarily locked after repeated wrong attempts. Try again in ${mins} minute${mins === 1 ? '' : 's'}.` });
+      return;
+    }
+    if (!acct.passwordHash) {
+      res.status(401).json({
+        error: acct.authProvider === 'google'
+          ? 'This account uses Google Sign-In. Please click "Continue with Google" or use Forgot Password to set a password.'
+          : 'Invalid email or password.',
+      });
+      return;
+    }
+    if (!verifyPassword(password, acct.passwordHash)) {
+      recordAuthFailure(rlKey);
+      acct.failedLoginCount = (acct.failedLoginCount || 0) + 1;
+      if (acct.failedLoginCount >= LOGIN_MAX_FAILS) {
+        acct.lockedUntil = Date.now() + LOGIN_LOCKOUT_MS;
+        acct.failedLoginCount = 0;
+        await saveAuthAccountToSupabase(acct);
+        res.status(429).json({ error: 'Too many wrong password attempts. Your account is locked for 15 minutes — or use Forgot Password.' });
+        return;
+      }
+      await saveAuthAccountToSupabase(acct);
+      const left = LOGIN_MAX_FAILS - acct.failedLoginCount;
+      res.status(401).json({ error: `Invalid email or password. (${left} attempt${left === 1 ? '' : 's'} left before temporary lockout.)` });
       return;
     }
     if (acct.accessStatus === 'suspended') {
@@ -1212,43 +2202,409 @@ async function startServer() {
     }
     clearAuthFailure(rlKey);
 
-    const token = signSessionToken({ uid: acct.id, email: acct.email, isAdmin: false });
+    // Require email verification before activating session (including one-time verification for legacy accounts!)
+    if (!acct.emailVerified) {
+      const otpRes = await issueAndSendOtp({ email: acct.email, purpose: 'verify_email', name: acct.name, enforceCooldown: true });
+      if (!otpRes.ok && otpRes.notConfigured) {
+        res.status(500).json({
+          error: 'Your email needs one-time verification, but email delivery is not configured on the server yet. Please contact the administrator.',
+          requiresVerification: true,
+          emailServiceMissing: true,
+        });
+        return;
+      }
+      res.status(403).json({
+        ok: false,
+        requiresVerification: true,
+        legacyMigration: Boolean(acct.legacyAccount),
+        email: acct.email,
+        resendCooldownSec: otpRes.resendCooldownSec || 60,
+        error: acct.legacyAccount
+          ? 'Security upgrade: please verify your email once with the 6-digit code we sent you. Your lectures, plan, and payments are completely safe.'
+          : 'Please verify your email address first. Enter the 6-digit code sent to your inbox.',
+      });
+      return;
+    }
+
+    acct.failedLoginCount = 0;
+    acct.lockedUntil = null;
+    acct.lastLoginAt = Date.now();
+    acct.updatedAt = Date.now();
+    await saveAuthAccountToSupabase(acct);
+
+    const token = signSessionToken({ uid: acct.id, email: acct.email, isAdmin: false, tokenVersion: acct.tokenVersion });
     res.json({ ok: true, token, user: toSafeUserDto(acct) });
+  });
+
+  app.post('/api/auth/forgot-password', async (req, res) => {
+    const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'local');
+    const emailCheck = validateEmailStrict(String((req.body ?? {}).email || ''));
+    if (!emailCheck.ok) {
+      res.status(400).json({ error: emailCheck.error || 'Please enter a valid email address.' });
+      return;
+    }
+    const email = emailCheck.email;
+    const rl = checkOtpSendRateLimit(ip, email);
+    if (!rl.ok) {
+      res.status(429).json({ error: rl.error });
+      return;
+    }
+    if (!getEmailServiceStatus().configured) {
+      res.status(500).json({
+        error: 'Email delivery is not configured on the server yet, so password reset codes cannot be sent. Please contact the administrator.',
+        emailServiceMissing: true,
+      });
+      return;
+    }
+    if (email === ADMIN_EMAIL && (process.env.ADMIN_PASSCODE || '').trim()) {
+      res.status(400).json({ error: 'Admin password is locked by the ADMIN_PASSCODE environment secret. Update it in Settings -> Secrets.' });
+      return;
+    }
+    const acct = email === ADMIN_EMAIL ? { name: 'Admin' } : await loadAuthAccountFromSupabase(email);
+    if (acct) {
+      const otpRes = await issueAndSendOtp({ email, purpose: 'reset_password', name: acct.name, enforceCooldown: true });
+      if (!otpRes.ok && otpRes.status === 429) {
+        res.status(429).json({ error: otpRes.error, resendCooldownSec: otpRes.resendCooldownSec });
+        return;
+      }
+    }
+    // Always return neutral response to prevent account enumeration
+    res.json({
+      ok: true,
+      email,
+      resendCooldownSec: 60,
+      message: 'If an account exists for that email, a 6-digit password reset code has been sent (valid for 10 minutes).',
+    });
+  });
+
+  app.post('/api/auth/reset-password', async (req, res) => {
+    const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'local');
+    if (!checkRateLimit(`reset:${ip}`)) {
+      res.status(429).json({ error: 'Too many attempts. Please wait a few minutes.' });
+      return;
+    }
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const emailCheck = validateEmailStrict(String(body.email || ''));
+    const code = String(body.code || '').trim();
+    const newPassword = String(body.newPassword || '');
+    if (!emailCheck.ok) {
+      res.status(400).json({ error: emailCheck.error || 'Please enter a valid email address.' });
+      return;
+    }
+    const email = emailCheck.email;
+    const pwCheck = validatePasswordStrength(newPassword, email);
+    if (!pwCheck.ok) {
+      res.status(400).json({ error: pwCheck.error });
+      return;
+    }
+    const check = await verifyAndConsumeOtp(email, 'reset_password', code);
+    if (!check.ok) {
+      recordAuthFailure(`reset:${ip}`);
+      res.status(check.status || 400).json({ error: check.error, attemptsLeft: check.attemptsLeft });
+      return;
+    }
+    clearAuthFailure(`reset:${ip}`);
+
+    if (email === ADMIN_EMAIL) {
+      if ((process.env.ADMIN_PASSCODE || '').trim()) {
+        res.status(400).json({ error: 'Admin password is controlled by ADMIN_PASSCODE env secret.' });
+        return;
+      }
+      await saveAdminHashToSupabase(hashPassword(newPassword), true);
+      res.json({ ok: true, message: 'Admin password updated! All previous sessions were signed out. Please sign in.' });
+      return;
+    }
+
+    const acct = await loadAuthAccountFromSupabase(email);
+    if (!acct) {
+      res.status(404).json({ error: 'Account not found.' });
+      return;
+    }
+    acct.passwordHash = hashPassword(newPassword);
+    acct.emailVerified = true;
+    acct.emailVerifiedAt = acct.emailVerifiedAt || Date.now();
+    acct.legacyAccount = false;
+    acct.authProvider = acct.authProvider === 'google' ? 'both' : acct.authProvider;
+    acct.tokenVersion = (acct.tokenVersion || 1) + 1; // Invalidates all existing sessions!
+    acct.failedLoginCount = 0;
+    acct.lockedUntil = null;
+    acct.updatedAt = Date.now();
+    await saveAuthAccountToSupabase(acct);
+    authAccountsFetchedAt.set(email, Date.now());
+    res.json({ ok: true, message: 'Password reset successfully! Please sign in with your new password.' });
+  });
+
+  app.post('/api/auth/change-password', async (req, res) => {
+    const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'local');
+    const authCheck = await verifyCallerEntitlement(req);
+    if (!authCheck.ok || !authCheck.ctx.authenticated || !authCheck.ctx.email) {
+      res.status(401).json({ error: 'Please sign in first.' });
+      return;
+    }
+    const email = authCheck.ctx.email;
+    const rlKey = `chgpwd:${ip}:${email}`;
+    if (!checkRateLimit(rlKey)) {
+      res.status(429).json({ error: 'Too many password change attempts. Please wait a few minutes.' });
+      return;
+    }
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const currentPassword = String(body.currentPassword || '');
+    const newPassword = String(body.newPassword || '');
+    const pwCheck = validatePasswordStrength(newPassword, email);
+    if (!pwCheck.ok) {
+      res.status(400).json({ error: pwCheck.error });
+      return;
+    }
+    const { token: oldToken } = extractBearerOrCookieToken(req);
+    const parsedOld = oldToken ? verifySessionToken(oldToken) : null;
+
+    if (authCheck.ctx.isAdmin) {
+      if ((process.env.ADMIN_PASSCODE || '').trim()) {
+        res.status(400).json({ error: 'Admin password is set via the ADMIN_PASSCODE environment secret. Update it in Settings -> Secrets.' });
+        return;
+      }
+      await loadAdminHashFromSupabase();
+      if (!claimedAdminPasswordHash || !verifyPassword(currentPassword, claimedAdminPasswordHash)) {
+        recordAuthFailure(rlKey);
+        res.status(401).json({ error: 'Current password is incorrect.' });
+        return;
+      }
+      await saveAdminHashToSupabase(hashPassword(newPassword), true);
+      if (parsedOld?.jti) await revokeSessionJti(parsedOld.jti, parsedOld.exp);
+      clearAuthFailure(rlKey);
+      const nextToken = signSessionToken({ uid: 'admin_primary', email: ADMIN_EMAIL, isAdmin: true, tokenVersion: claimedAdminTokenVersion });
+      res.json({ ok: true, token: nextToken, message: 'Admin password changed and other sessions signed out.' });
+      return;
+    }
+
+    const acct = await loadAuthAccountFromSupabase(email);
+    if (!acct) {
+      res.status(404).json({ error: 'Account not found.' });
+      return;
+    }
+    if (acct.passwordHash) {
+      if (!verifyPassword(currentPassword, acct.passwordHash)) {
+        recordAuthFailure(rlKey);
+        res.status(401).json({ error: 'Current password is incorrect.' });
+        return;
+      }
+      if (verifyPassword(newPassword, acct.passwordHash)) {
+        res.status(400).json({ error: 'New password must be different from your current password.' });
+        return;
+      }
+    }
+    clearAuthFailure(rlKey);
+    acct.passwordHash = hashPassword(newPassword);
+    acct.authProvider = acct.authProvider === 'google' ? 'both' : acct.authProvider;
+    acct.tokenVersion = (acct.tokenVersion || 1) + 1;
+    acct.updatedAt = Date.now();
+    await saveAuthAccountToSupabase(acct);
+    if (parsedOld?.jti) await revokeSessionJti(parsedOld.jti, parsedOld.exp);
+    const nextToken = signSessionToken({ uid: acct.id, email: acct.email, isAdmin: false, tokenVersion: acct.tokenVersion });
+    res.json({ ok: true, token: nextToken, user: toSafeUserDto(acct), message: 'Password updated! Other devices have been signed out.' });
+  });
+
+  app.post('/api/auth/logout', async (req, res) => {
+    const { token, source } = extractBearerOrCookieToken(req);
+    if (source === 'cookie' && req.headers.origin && !isAllowedCookieMutationOrigin(req.headers.origin)) {
+      res.status(403).json({ error: 'Forbidden origin.' });
+      return;
+    }
+    if (token && token.startsWith('qs.')) {
+      const parsed = verifySessionToken(token);
+      if (parsed?.jti) {
+        await revokeSessionJti(parsed.jti, parsed.exp);
+      }
+    }
+    res.clearCookie(OAUTH_SESSION_COOKIE_NAME, {
+      httpOnly: true,
+      secure: true,
+      sameSite: 'none',
+      path: '/',
+    });
+    res.json({ ok: true });
+  });
+
+  // Google OAuth 2.0 Popup Flow (follows AI Studio iframe constraints strictly)
+  app.get('/api/auth/google/url', (_req, res) => {
+    const clientId = (process.env['GOOGLE_CLIENT_ID'] || '').trim();
+    if (!clientId || !isGoogleOAuthConfigured()) {
+      res.status(400).json({
+        error: 'Google Sign-In is not configured yet. Add GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in Settings -> Secrets.',
+        notConfigured: true,
+      });
+      return;
+    }
+    const { state, nonce } = createOAuthState();
+    res.cookie(OAUTH_STATE_COOKIE_NAME, nonce, {
+      httpOnly: true,
+      secure: true,
+      sameSite: 'none',
+      path: '/auth/callback',
+      maxAge: OAUTH_STATE_TTL_MS,
+    });
+    const redirectUri = `${getAppUrl()}/auth/callback`;
+    const params = new URLSearchParams({
+      client_id: clientId,
+      redirect_uri: redirectUri,
+      response_type: 'code',
+      scope: 'openid email profile',
+      prompt: 'select_account',
+      state,
+    });
+    res.json({ url: `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}` });
+  });
+
+  app.get(['/auth/callback', '/auth/callback/'], async (req, res) => {
+    const error = typeof req.query['error'] === 'string' ? req.query['error'] : undefined;
+    const code = typeof req.query['code'] === 'string' ? req.query['code'] : undefined;
+    const state = typeof req.query['state'] === 'string' ? req.query['state'] : undefined;
+    const stateNonce = typeof req.cookies?.[OAUTH_STATE_COOKIE_NAME] === 'string' ? req.cookies[OAUTH_STATE_COOKIE_NAME] : undefined;
+
+    res.clearCookie(OAUTH_STATE_COOKIE_NAME, {
+      httpOnly: true,
+      secure: true,
+      sameSite: 'none',
+      path: '/auth/callback',
+    });
+
+    if (error || !code || !consumeOAuthState(state, stateNonce)) {
+      res.status(400).type('html').send(renderOAuthCallbackHtml(false, error || 'Invalid or expired sign-in state.'));
+      return;
+    }
+
+    try {
+      const tokenResp = await fetch('https://oauth2.googleapis.com/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+        body: new URLSearchParams({
+          grant_type: 'authorization_code',
+          client_id: (process.env['GOOGLE_CLIENT_ID'] || '').trim(),
+          client_secret: (process.env['GOOGLE_CLIENT_SECRET'] || '').trim(),
+          code,
+          redirect_uri: `${getAppUrl()}/auth/callback`,
+        }),
+      });
+      const tokenData = (await tokenResp.json()) as { access_token?: string; error?: string };
+      if (!tokenResp.ok || !tokenData.access_token) {
+        throw new Error(tokenData.error || 'Token exchange failed');
+      }
+      const userResp = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+        headers: { Authorization: `Bearer ${tokenData.access_token}` },
+      });
+      const profile = (await userResp.json()) as { email?: string; email_verified?: boolean; name?: string };
+      const email = String(profile.email || '').trim().toLowerCase();
+      if (!userResp.ok || !email || !profile.email_verified) {
+        res.status(400).type('html').send(renderOAuthCallbackHtml(false, 'Google did not provide a verified email address.'));
+        return;
+      }
+
+      let sessionToken = '';
+      if (email === ADMIN_EMAIL) {
+        await loadAdminHashFromSupabase();
+        sessionToken = signSessionToken({ uid: 'admin_primary', email: ADMIN_EMAIL, isAdmin: true, tokenVersion: claimedAdminTokenVersion });
+      } else {
+        let acct = await loadAuthAccountFromSupabase(email);
+        const now = Date.now();
+        if (!acct) {
+          acct = {
+            id: `usr_${crypto.randomBytes(6).toString('hex')}`,
+            email,
+            name: String(profile.name || email.split('@')[0]).slice(0, 120),
+            passwordHash: '',
+            planId: 'free',
+            country: 'Pakistan',
+            educationLevel: 'Undergraduate',
+            institution: '',
+            paymentMethod: '',
+            accessStatus: 'active',
+            toolOverrides: [],
+            blockedTools: [],
+            emailVerified: true,
+            emailVerifiedAt: now,
+            authProvider: 'google',
+            tokenVersion: 1,
+            legacyAccount: false,
+            failedLoginCount: 0,
+            lockedUntil: null,
+            lastLoginAt: now,
+            createdAt: now,
+            updatedAt: now,
+          };
+        } else {
+          if (acct.accessStatus === 'suspended') {
+            res.status(403).type('html').send(renderOAuthCallbackHtml(false, 'Your account has been suspended by Admin.'));
+            return;
+          }
+          acct.emailVerified = true;
+          acct.emailVerifiedAt = acct.emailVerifiedAt || now;
+          acct.legacyAccount = false;
+          acct.authProvider = acct.passwordHash ? 'both' : 'google';
+          acct.lastLoginAt = now;
+          acct.updatedAt = now;
+        }
+        await saveAuthAccountToSupabase(acct);
+        sessionToken = signSessionToken({ uid: acct.id, email: acct.email, isAdmin: false, tokenVersion: acct.tokenVersion });
+      }
+
+      res.cookie(OAUTH_SESSION_COOKIE_NAME, sessionToken, {
+        httpOnly: true,
+        secure: true,
+        sameSite: 'none',
+        path: '/',
+        maxAge: SESSION_TTL_MS,
+      });
+      res.type('html').send(renderOAuthCallbackHtml(true));
+    } catch (err) {
+      console.error('[Qalam Studio] Google OAuth callback error:', getErrorMessage(err));
+      // Avoid 502/503/504 per AI Studio Nginx proxy rule
+      res.status(500).type('html').send(renderOAuthCallbackHtml(false, 'Google sign-in failed. Please try again.'));
+    }
+  });
+
+  // Exchange the HttpOnly OAuth cookie for the frontend's session state (never passes token in postMessage)
+  app.get('/api/auth/google/session', async (req, res) => {
+    const cookieToken = typeof req.cookies?.[OAUTH_SESSION_COOKIE_NAME] === 'string' ? req.cookies[OAUTH_SESSION_COOKIE_NAME].trim() : '';
+    if (!cookieToken) {
+      res.status(401).json({ error: 'No Google sign-in session found.' });
+      return;
+    }
+    const authCheck = await verifyCallerEntitlement(req);
+    if (!authCheck.ok || !authCheck.ctx.authenticated || !authCheck.ctx.email) {
+      res.clearCookie(OAUTH_SESSION_COOKIE_NAME, { httpOnly: true, secure: true, sameSite: 'none', path: '/' });
+      res.status(401).json({ error: 'Google sign-in session expired.' });
+      return;
+    }
+    if (authCheck.ctx.isAdmin) {
+      res.json({ ok: true, token: cookieToken, user: makeAdminUserDto() });
+      return;
+    }
+    const acct = await loadAuthAccountFromSupabase(authCheck.ctx.email);
+    if (!acct) {
+      res.status(401).json({ error: 'Account not found.' });
+      return;
+    }
+    res.json({ ok: true, token: cookieToken, user: toSafeUserDto(acct) });
   });
 
   app.get('/api/auth/me', async (req, res) => {
     const authCheck = await verifyCallerEntitlement(req);
     if (!authCheck.ok || !authCheck.ctx.authenticated || !authCheck.ctx.email) {
-      res.status(401).json({ error: 'Not signed in.' });
+      res.status(authCheck.ok ? 401 : authCheck.status).json({ error: authCheck.ok ? 'Not signed in.' : authCheck.error });
       return;
     }
     if (authCheck.ctx.isAdmin) {
-      res.json({
-        ok: true,
-        user: {
-          id: 'admin_primary',
-          email: ADMIN_EMAIL,
-          name: 'Engr. Subhan (Admin)',
-          planId: 'pro',
-          planLabel: 'Pro',
-          country: 'Pakistan',
-          educationLevel: 'Educator / Faculty',
-          institution: 'Qalam Studio Admin',
-          paymentMethod: 'Bank Transfer',
-          accessStatus: 'active',
-          allowedTools: [...PLAN_INCLUDED_TOOLS.pro],
-          isAdmin: true,
-        },
-      });
+      res.json({ ok: true, user: makeAdminUserDto() });
       return;
     }
-    const acct = await loadAuthAccountFromSupabase(authCheck.ctx.email);
+    const { acct, dbVerified } = await loadAuthAccountWithMeta(authCheck.ctx.email);
     if (acct) {
-      res.json({ ok: true, user: toSafeUserDto(acct) });
+      res.json({ ok: true, dbVerified, user: toSafeUserDto(acct) });
       return;
     }
     res.json({
       ok: true,
+      dbVerified,
       user: {
         id: authCheck.ctx.uid || 'user',
         email: authCheck.ctx.email,
@@ -1256,6 +2612,7 @@ async function startServer() {
         planId: authCheck.ctx.planId,
         planLabel: planLabel(authCheck.ctx.planId),
         accessStatus: authCheck.ctx.accessStatus,
+        emailVerified: true,
         allowedTools: [...authCheck.ctx.allowedTools],
         isAdmin: false,
       },
@@ -1275,6 +2632,7 @@ async function startServer() {
       return;
     }
     const usersByEmail = new Map<string, Record<string, unknown>>();
+    const duplicateGroups: Array<{ email: string; count: number; ids: string[] }> = [];
     for (const acct of authAccounts.values()) {
       usersByEmail.set(acct.email, toSafeUserDto(acct));
     }
@@ -1283,17 +2641,22 @@ async function startServer() {
     for (const p of localPayments.values()) {
       paymentsById.set(p.id, { ...p });
     }
+    const lectureCounts = new Map<string, number>();
 
     const { client, configured } = getSupabaseServer();
     if (configured && client) {
       try {
-        const [{ data: dbUsers }, { data: dbPayments }] = await Promise.all([
-          client.from('users').select('*').order('updated_at', { ascending: false }).limit(200),
-          client.from('payments').select('*').order('created_at', { ascending: false }).limit(200),
+        const [{ data: dbUsers }, { data: dbPayments }, { data: dbLects }] = await Promise.all([
+          client.from('users').select('*').order('updated_at', { ascending: false }).limit(500),
+          client.from('payments').select('*').order('created_at', { ascending: false }).limit(500),
+          client.from('lectures').select('user_email').limit(5000),
         ]);
+        const dupMap = new Map<string, string[]>();
         for (const u of dbUsers || []) {
-          const email = String(u.email || '').toLowerCase();
+          const email = String(u.email || '').trim().toLowerCase();
           if (!email) continue;
+          if (!dupMap.has(email)) dupMap.set(email, []);
+          dupMap.get(email)!.push(String(u.id || ''));
           const mapped = mapSupabaseRowToAuthAccount(u as Record<string, unknown>);
           if (mapped) {
             const mem = authAccounts.get(email);
@@ -1302,33 +2665,82 @@ async function startServer() {
             usersByEmail.set(email, toSafeUserDto(mapped));
           }
         }
+        for (const [em, ids] of dupMap.entries()) {
+          if (ids.length > 1) duplicateGroups.push({ email: em, count: ids.length, ids });
+        }
         for (const p of dbPayments || []) {
           const id = String(p.id);
           const mem = localPayments.get(id);
           paymentsById.set(id, { ...p, receipt_image: p.receipt_image || p.receipt_url || mem?.receipt_image || '' });
+        }
+        for (const l of dbLects || []) {
+          const em = String((l as Record<string, unknown>).user_email || '').trim().toLowerCase();
+          if (em) lectureCounts.set(em, (lectureCounts.get(em) || 0) + 1);
         }
       } catch {
         // return in-memory records cleanly
       }
     }
 
-    const users = [...usersByEmail.values()];
     const payments = [...paymentsById.values()].sort((a, b) =>
       String(b.created_at || b.updated_at || '').localeCompare(String(a.created_at || a.updated_at || ''))
     );
+    const latestPaymentByEmail = new Map<string, { status: string; amount: string; plan: string }>();
+    for (const p of payments) {
+      const em = String(p.user_email || '').trim().toLowerCase();
+      if (em && !latestPaymentByEmail.has(em)) {
+        latestPaymentByEmail.set(em, {
+          status: String(p.status || 'Pending'),
+          amount: String(p.amount_display || ''),
+          plan: String(p.plan_name || ''),
+        });
+      }
+    }
 
+    const users: Array<Record<string, unknown>> = [...usersByEmail.values()].map((u): Record<string, unknown> => {
+      const em = String(u.email || '').toLowerCase();
+      const lp = latestPaymentByEmail.get(em);
+      return {
+        ...u,
+        lectureCount: lectureCounts.get(em) || 0,
+        paymentStatus: lp?.status || 'None',
+        paymentAmount: lp?.amount || '',
+        paymentPlan: lp?.plan || '',
+      };
+    });
+
+    const emailSvc = getEmailServiceStatus();
     res.json({
       ok: true,
       stats: {
         totalUsers: users.length,
+        verifiedUsers: users.filter((u) => Boolean(u.emailVerified)).length,
         paidUsers: users.filter((u) => u.planId && u.planId !== 'free').length,
         pendingPayments: payments.filter((p) => String(p.status).toLowerCase() === 'pending').length,
         approvedPayments: payments.filter((p) => String(p.status).toLowerCase() === 'approved').length,
+        duplicateGroups: duplicateGroups.length,
+      },
+      duplicateGroups,
+      serviceStatus: {
+        emailServiceConfigured: emailSvc.configured,
+        emailProvider: emailSvc.provider,
+        googleOAuthConfigured: isGoogleOAuthConfigured(),
+        supabaseConfigured: configured,
       },
       users,
       payments,
       payoutSettings: currentPayoutSettings,
     });
+  });
+
+  app.post('/api/admin/users/deduplicate', async (req, res) => {
+    const authCheck = await verifyCallerEntitlement(req);
+    if (!authCheck.ok || !authCheck.ctx.isAdmin) {
+      res.status(403).json({ error: 'Admin access required.' });
+      return;
+    }
+    const result = await deduplicateSupabaseUsers();
+    res.json({ ok: !result.error, ...result });
   });
 
   app.patch('/api/admin/users/:email', async (req, res) => {
@@ -1346,6 +2758,7 @@ async function startServer() {
     const planId = body.planId ? normalizePlanId(body.planId) : undefined;
     const accessStatus =
       body.accessStatus === 'suspended' ? 'suspended' : body.accessStatus === 'active' ? 'active' : undefined;
+    const emailVerified = typeof body.emailVerified === 'boolean' ? body.emailVerified : undefined;
     const toolOverrides = Array.isArray(body.toolOverrides)
       ? body.toolOverrides.map((x) => String(x)).filter((x) => PLAN_INCLUDED_TOOLS.pro.includes(x))
       : undefined;
@@ -1368,19 +2781,131 @@ async function startServer() {
         accessStatus: accessStatus || 'active',
         toolOverrides: toolOverrides || [],
         blockedTools: blockedTools || [],
+        emailVerified: emailVerified ?? false,
+        emailVerifiedAt: emailVerified ? Date.now() : null,
+        authProvider: 'password',
+        tokenVersion: 1,
+        legacyAccount: false,
+        failedLoginCount: 0,
+        lockedUntil: null,
+        lastLoginAt: null,
         createdAt: Date.now(),
         updatedAt: Date.now(),
       };
     } else {
       if (planId) acct.planId = planId;
-      if (accessStatus) acct.accessStatus = accessStatus;
+      if (accessStatus) {
+        if (accessStatus === 'suspended' && acct.accessStatus !== 'suspended') {
+          acct.tokenVersion = (acct.tokenVersion || 1) + 1; // Kill active sessions immediately
+        }
+        acct.accessStatus = accessStatus;
+      }
+      if (emailVerified !== undefined) {
+        acct.emailVerified = emailVerified;
+        acct.emailVerifiedAt = emailVerified ? Date.now() : null;
+        if (emailVerified) acct.legacyAccount = false;
+      }
       if (toolOverrides) acct.toolOverrides = toolOverrides;
       if (blockedTools) acct.blockedTools = blockedTools;
       acct.updatedAt = Date.now();
     }
 
-    await saveAuthAccountToSupabase(acct);
-    res.json({ ok: true, user: toSafeUserDto(acct) });
+    const saveRes = await saveAuthAccountToSupabase(acct);
+    if (saveRes.ok) authAccountsFetchedAt.set(email, Date.now());
+    res.json({
+      ok: true,
+      user: toSafeUserDto(acct),
+      persistedToSupabase: saveRes.ok,
+      warning: saveRes.ok
+        ? undefined
+        : 'Updated in temporary server memory only because Supabase could not be reached. This change may reset when the server restarts.',
+    });
+  });
+
+  app.post('/api/admin/users/:email/reset-password', async (req, res) => {
+    const authCheck = await verifyCallerEntitlement(req);
+    if (!authCheck.ok || !authCheck.ctx.isAdmin) {
+      res.status(403).json({ error: 'Admin access required.' });
+      return;
+    }
+    const email = decodeURIComponent(String(req.params.email || '')).trim().toLowerCase();
+    if (!email || email === ADMIN_EMAIL) {
+      res.status(400).json({ error: 'Invalid user email.' });
+      return;
+    }
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const mode = body.mode === 'send-otp' ? 'send-otp' : 'set-password';
+    const acct = await loadAuthAccountFromSupabase(email);
+    if (!acct) {
+      res.status(404).json({ error: 'User account not found.' });
+      return;
+    }
+    if (mode === 'send-otp') {
+      const otpRes = await issueAndSendOtp({ email, purpose: 'reset_password', name: acct.name, enforceCooldown: false });
+      if (!otpRes.ok) {
+        res.status(otpRes.status || 500).json({ error: otpRes.error || 'Could not send reset email.' });
+        return;
+      }
+      res.json({ ok: true, message: `6-digit password reset code emailed to ${email}.` });
+      return;
+    }
+    const newPassword = String(body.newPassword || '');
+    const pwCheck = validatePasswordStrength(newPassword, email);
+    if (!pwCheck.ok) {
+      res.status(400).json({ error: pwCheck.error });
+      return;
+    }
+    acct.passwordHash = hashPassword(newPassword);
+    acct.authProvider = acct.authProvider === 'google' ? 'both' : acct.authProvider;
+    acct.tokenVersion = (acct.tokenVersion || 1) + 1;
+    acct.failedLoginCount = 0;
+    acct.lockedUntil = null;
+    acct.updatedAt = Date.now();
+    const saveRes = await saveAuthAccountToSupabase(acct);
+    if (saveRes.ok) authAccountsFetchedAt.set(email, Date.now());
+    res.json({
+      ok: true,
+      persistedToSupabase: saveRes.ok,
+      message: `Password reset for ${email} and all their active sessions were signed out.`,
+    });
+  });
+
+  app.delete('/api/admin/users/:email', async (req, res) => {
+    const authCheck = await verifyCallerEntitlement(req);
+    if (!authCheck.ok || !authCheck.ctx.isAdmin) {
+      res.status(403).json({ error: 'Admin access required.' });
+      return;
+    }
+    const email = decodeURIComponent(String(req.params.email || '')).trim().toLowerCase();
+    if (!email || email === ADMIN_EMAIL) {
+      res.status(400).json({ error: 'Cannot delete the Admin account.' });
+      return;
+    }
+    const deleteData = req.query.deleteData === 'true' || Boolean((req.body ?? {}).deleteData);
+    authAccounts.delete(email);
+    authAccountsFetchedAt.delete(email);
+    localOtpStore.delete(`${email}:verify_email`);
+    localOtpStore.delete(`${email}:reset_password`);
+    userCloudBackups.delete(email);
+
+    let persistedToSupabase = false;
+    const { client, configured } = getSupabaseServer();
+    if (configured && client) {
+      try {
+        await client.from('auth_otps').delete().eq('email', email);
+        const { error: delUserErr } = await client.from('users').delete().eq('email', email);
+        persistedToSupabase = !delUserErr;
+        if (deleteData) {
+          await Promise.all([
+            client.from('lectures').delete().eq('user_email', email),
+            client.from('subjects').delete().eq('user_email', email),
+          ]);
+        }
+      } catch (err) {
+        console.warn('[Qalam Studio] Error deleting user from Supabase:', getErrorMessage(err));
+      }
+    }
+    res.json({ ok: true, deletedEmail: email, deletedData: deleteData, persistedToSupabase });
   });
 
   app.patch('/api/admin/payments/:id', async (req, res) => {
@@ -1407,45 +2932,82 @@ async function startServer() {
       payPlan = payPlan === 'free' ? memPay.plan_id : payPlan;
     }
 
+    let paymentPersisted = false;
+    let planPersisted = status !== 'Approved';
+    let persistError = '';
     const { client, configured } = getSupabaseServer();
     if (configured && client) {
       try {
-        const { data: updatedPay } = await client
+        const { data: updatedPay, error: payErr } = await client
           .from('payments')
           .update({ status, admin_note: adminNote, updated_at: new Date().toISOString() })
           .eq('id', id)
           .select()
           .maybeSingle();
-        if (updatedPay) {
+        if (payErr) {
+          persistError = payErr.message;
+          console.warn('[Qalam Studio] Failed to update payment in Supabase:', payErr.message);
+        } else if (updatedPay) {
+          paymentPersisted = true;
           payEmail = payEmail || String(updatedPay.user_email || '').toLowerCase();
           if (updatedPay.plan_name) payPlan = normalizePlanId(updatedPay.plan_name);
         }
-      } catch {
-        // non-fatal
+      } catch (err) {
+        persistError = getErrorMessage(err);
+        console.warn('[Qalam Studio] Supabase unreachable while updating payment:', persistError);
       }
     }
 
     // Automatically activate plan in Supabase when Admin approves receipt!
     if (status === 'Approved' && payEmail && payPlan !== 'free') {
-      const acct = await loadAuthAccountFromSupabase(payEmail);
-      if (acct) {
+      let acct = await loadAuthAccountFromSupabase(payEmail);
+      if (!acct) {
+        acct = {
+          id: `usr_${crypto.randomBytes(6).toString('hex')}`,
+          email: payEmail,
+          name: payEmail.split('@')[0] || 'Student',
+          passwordHash: '',
+          planId: payPlan,
+          country: 'Pakistan',
+          educationLevel: 'Undergraduate',
+          institution: '',
+          paymentMethod: '',
+          accessStatus: 'active',
+          toolOverrides: [],
+          blockedTools: [],
+          emailVerified: false,
+          emailVerifiedAt: null,
+          authProvider: 'password',
+          tokenVersion: 1,
+          legacyAccount: false,
+          failedLoginCount: 0,
+          lockedUntil: null,
+          lastLoginAt: null,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        };
+      } else {
         acct.planId = payPlan;
         acct.accessStatus = 'active';
         acct.updatedAt = Date.now();
-        await saveAuthAccountToSupabase(acct);
-      } else if (configured && client) {
-        try {
-          await client
-            .from('users')
-            .update({ plan: planLabel(payPlan), updated_at: new Date().toISOString() })
-            .eq('email', payEmail);
-        } catch {
-          // non-fatal
-        }
       }
+      const saveRes = await saveAuthAccountToSupabase(acct);
+      planPersisted = saveRes.ok;
+      if (planPersisted) authAccountsFetchedAt.set(payEmail, Date.now());
     }
 
-    res.json({ ok: true, id, status, userEmail: payEmail, activatedPlan: status === 'Approved' ? payPlan : null });
+    const persistedToSupabase = paymentPersisted && planPersisted;
+    res.json({
+      ok: true,
+      id,
+      status,
+      userEmail: payEmail,
+      activatedPlan: status === 'Approved' ? payPlan : null,
+      persistedToSupabase,
+      warning: persistedToSupabase
+        ? undefined
+        : `Saved in temporary server memory only — Supabase did not persist this ${!paymentPersisted ? 'payment' : 'plan'} change${persistError ? ` (${persistError})` : ''}. It may reset when the server restarts.`,
+    });
   });
 
   app.put('/api/admin/payout-settings', async (req, res) => {
@@ -1534,7 +3096,15 @@ async function startServer() {
       res.json({ ok: false, tableReady: !isMissingTableError(error), error: error.message, rows: [] });
       return;
     }
-    res.json({ ok: true, tableReady: true, rows: data || [] });
+    // NEVER expose password_hash or internal security fields in API responses
+    const safeRows = (data || []).map((row) => {
+      const copy = { ...(row as Record<string, unknown>) };
+      delete copy.password_hash;
+      delete copy.failed_login_count;
+      delete copy.locked_until;
+      return copy;
+    });
+    res.json({ ok: true, tableReady: true, rows: safeRows });
   });
 
   app.post('/api/supabase/users', async (req, res) => {
@@ -1552,12 +3122,24 @@ async function startServer() {
     const email = authCheck.ctx.isAdmin
       ? String(body.email || '').trim().toLowerCase().slice(0, 160)
       : String(authCheck.ctx.email || '').trim().toLowerCase().slice(0, 160);
-    const id = String(body.id || authCheck.ctx.uid || `usr_${Date.now()}`).trim().slice(0, 128);
+    const id = authCheck.ctx.isAdmin
+      ? String(body.id || authCheck.ctx.uid || `usr_${Date.now()}`).trim().slice(0, 128)
+      : String(authCheck.ctx.uid || '').trim().slice(0, 128);
     const name = String(body.name || email.split('@')[0] || 'Qalam Member').trim().slice(0, 120);
-    // Only Admin can assign a paid plan; regular users keep their verified server plan
-    const plan = authCheck.ctx.isAdmin
+    // Only Admin can assign a paid plan; regular users keep their verified Supabase plan (never downgrade to Free!)
+    let plan = authCheck.ctx.isAdmin
       ? planLabel(normalizePlanId(body.plan || 'Free'))
       : planLabel(authCheck.ctx.planId);
+    if (!authCheck.ctx.isAdmin && plan === 'Free' && email) {
+      const { acct: dbAcct, dbVerified } = await loadAuthAccountWithMeta(email);
+      if (!dbVerified && !dbAcct) {
+        res.status(503).json({ ok: false, error: 'Cannot update user profile while Supabase is unavailable.' });
+        return;
+      }
+      if (dbAcct && dbAcct.planId !== 'free') {
+        plan = planLabel(dbAcct.planId);
+      }
+    }
     if (!id || !email) {
       res.status(400).json({ ok: false, error: 'id and email are required.' });
       return;
@@ -1583,7 +3165,13 @@ async function startServer() {
       res.json({ ok: false, tableReady: !isMissingTableError(error), error: error.message });
       return;
     }
-    res.json({ ok: true, row: data });
+    const safeRow = data ? { ...(data as Record<string, unknown>) } : null;
+    if (safeRow) {
+      delete safeRow.password_hash;
+      delete safeRow.failed_login_count;
+      delete safeRow.locked_until;
+    }
+    res.json({ ok: true, row: safeRow });
   });
 
   // 2. Payments table sync (non-admin submissions are strictly forced to status: 'Pending')
@@ -2115,6 +3703,9 @@ async function startServer() {
           pastedEntries: Array.isArray(obj.pastedEntries) ? obj.pastedEntries.slice(0, 120) : [],
           bookmarks: Array.isArray(obj.bookmarks) ? obj.bookmarks.slice(0, 120) : [],
           pipeline: obj.pipeline && typeof obj.pipeline === 'object' ? obj.pipeline : {},
+          aiAssignments: Array.isArray(obj.aiAssignments) ? obj.aiAssignments.slice(0, 20) : [],
+          aiTasks: Array.isArray(obj.aiTasks) ? obj.aiTasks.slice(0, 40) : [],
+          aiQuiz: Array.isArray(obj.aiQuiz) ? obj.aiQuiz.slice(0, 40) : [],
           completePdfHtml: String(obj.completePdfHtml || obj.pdf_html || '').slice(0, 300000),
           durationSec: Number(obj.durationSec || obj.duration_sec || 0),
           createdAt: Number(obj.createdAt || Date.now()),
@@ -2155,6 +3746,9 @@ async function startServer() {
               definitions: l.definitions,
               homework: l.homework,
               summaryArr: l.summaryArr,
+              aiAssignments: l.aiAssignments,
+              aiTasks: l.aiTasks,
+              aiQuiz: l.aiQuiz,
             },
             homework_suggestions: l.homework,
             duration_sec: l.durationSec,
@@ -2247,6 +3841,9 @@ async function startServer() {
                 homework: Array.isArray(nObj.homework) ? nObj.homework : (Array.isArray(r.homework_suggestions) ? r.homework_suggestions : []),
                 bookmarks: Array.isArray(nObj.bookmarks) ? nObj.bookmarks : [],
                 pastedEntries: Array.isArray(nObj.pastedEntries) ? nObj.pastedEntries : [],
+                aiAssignments: Array.isArray(nObj.aiAssignments) ? nObj.aiAssignments : [],
+                aiTasks: Array.isArray(nObj.aiTasks) ? nObj.aiTasks : [],
+                aiQuiz: Array.isArray(nObj.aiQuiz) ? nObj.aiQuiz : [],
                 pipeline: r.pipeline_json && typeof r.pipeline_json === 'object' ? r.pipeline_json : null,
                 completePdfHtml: String(r.pdf_html || ''),
                 durationSec: Number(r.duration_sec || 0),

@@ -26,6 +26,75 @@ alter table public.users add column if not exists password_hash text default '';
 alter table public.users add column if not exists access_status text not null default 'active';
 alter table public.users add column if not exists tool_overrides jsonb not null default '[]'::jsonb;
 alter table public.users add column if not exists blocked_tools jsonb not null default '[]'::jsonb;
+alter table public.users add column if not exists email_verified boolean not null default false;
+alter table public.users add column if not exists email_verified_at timestamptz;
+alter table public.users add column if not exists auth_provider text not null default 'password';
+alter table public.users add column if not exists token_version integer not null default 1;
+alter table public.users add column if not exists legacy_account boolean not null default false;
+alter table public.users add column if not exists failed_login_count integer not null default 0;
+alter table public.users add column if not exists locked_until timestamptz;
+alter table public.users add column if not exists last_login_at timestamptz;
+
+-- Mark existing pre-verification rows with password hashes as legacy so they verify once on next login
+update public.users
+set legacy_account = true
+where email_verified = false and coalesce(password_hash, '') <> '' and legacy_account = false;
+
+-- Normalize email casing & merge/remove any duplicate accounts sharing lower(trim(email))
+-- Winner priority: paid plan (Pro > Research > Student > Free), verified email, has password, earliest created_at
+do $$
+declare
+  dup record;
+  winner_id text;
+  merged_overrides jsonb;
+  merged_blocked jsonb;
+  best_plan text;
+begin
+  for dup in
+    select lower(trim(email)) as norm_email
+    from public.users
+    group by lower(trim(email))
+    having count(*) > 1
+  loop
+    select id into winner_id
+    from public.users
+    where lower(trim(email)) = dup.norm_email
+    order by
+      case plan when 'Pro' then 4 when 'Research' then 3 when 'Student' then 2 else 1 end desc,
+      email_verified desc,
+      case when coalesce(password_hash, '') <> '' then 1 else 0 end desc,
+      created_at asc
+    limit 1;
+
+    select plan into best_plan
+    from public.users
+    where lower(trim(email)) = dup.norm_email
+    order by case plan when 'Pro' then 4 when 'Research' then 3 when 'Student' then 2 else 1 end desc
+    limit 1;
+
+    select coalesce(jsonb_agg(distinct elem), '[]'::jsonb) into merged_overrides
+    from public.users u, jsonb_array_elements_text(coalesce(u.tool_overrides, '[]'::jsonb)) elem
+    where lower(trim(u.email)) = dup.norm_email;
+
+    select coalesce(jsonb_agg(distinct elem), '[]'::jsonb) into merged_blocked
+    from public.users u, jsonb_array_elements_text(coalesce(u.blocked_tools, '[]'::jsonb)) elem
+    where lower(trim(u.email)) = dup.norm_email;
+
+    update public.users
+    set
+      email = dup.norm_email,
+      plan = coalesce(best_plan, plan),
+      tool_overrides = merged_overrides,
+      blocked_tools = merged_blocked,
+      updated_at = now()
+    where id = winner_id;
+
+    delete from public.users
+    where lower(trim(email)) = dup.norm_email and id <> winner_id;
+  end loop;
+end $$;
+
+update public.users set email = lower(trim(email)) where email <> lower(trim(email));
 
 -- 2. PAYMENTS TABLE (TID, sender number, receipt image, status Pending / Approved / Rejected)
 create table if not exists public.payments (
@@ -104,8 +173,32 @@ create table if not exists public.app_settings (
   updated_at timestamptz not null default now()
 );
 
--- Indexes for fast per-user and per-date lookups
+-- 6. AUTH OTPS TABLE (hashed 6-digit codes for email verification & password reset, 10 min TTL, max 5 attempts)
+create table if not exists public.auth_otps (
+  id text primary key,
+  email text not null,
+  purpose text not null check (purpose in ('verify_email', 'reset_password')),
+  code_hash text not null,
+  attempts integer not null default 0,
+  max_attempts integer not null default 5,
+  expires_at timestamptz not null,
+  consumed_at timestamptz,
+  resend_after timestamptz not null,
+  created_at timestamptz not null default now()
+);
+
+-- 7. REVOKED SESSIONS TABLE (invalidates logged-out session JTIs across restarts)
+create table if not exists public.revoked_sessions (
+  jti text primary key,
+  expires_at timestamptz not null,
+  revoked_at timestamptz not null default now()
+);
+
+-- Indexes for fast per-user, unique case-insensitive email, OTP, and per-date lookups
+create unique index if not exists idx_users_email_lower_unique on public.users (lower(trim(email)));
 create index if not exists idx_users_email on public.users(email);
+create index if not exists idx_auth_otps_email_purpose on public.auth_otps(email, purpose, created_at desc);
+create index if not exists idx_revoked_sessions_exp on public.revoked_sessions(expires_at);
 create index if not exists idx_payments_status on public.payments(status);
 create index if not exists idx_payments_email on public.payments(user_email);
 create index if not exists idx_subjects_user_email on public.subjects(user_email);
@@ -121,6 +214,8 @@ alter table public.payments enable row level security;
 alter table public.subjects enable row level security;
 alter table public.lectures enable row level security;
 alter table public.app_settings enable row level security;
+alter table public.auth_otps enable row level security;
+alter table public.revoked_sessions enable row level security;
 
 drop policy if exists "qalam_users_rw" on public.users;
 create policy "qalam_users_rw" on public.users for all to anon, authenticated using (true) with check (true);
@@ -136,6 +231,12 @@ create policy "qalam_lectures_rw" on public.lectures for all to anon, authentica
 
 drop policy if exists "qalam_app_settings_rw" on public.app_settings;
 create policy "qalam_app_settings_rw" on public.app_settings for all to anon, authenticated using (true) with check (true);
+
+drop policy if exists "qalam_auth_otps_rw" on public.auth_otps;
+create policy "qalam_auth_otps_rw" on public.auth_otps for all to anon, authenticated using (true) with check (true);
+
+drop policy if exists "qalam_revoked_sessions_rw" on public.revoked_sessions;
+create policy "qalam_revoked_sessions_rw" on public.revoked_sessions for all to anon, authenticated using (true) with check (true);
 
 -- Storage bucket for lecture audio, synced video, imported long audio & board photos
 insert into storage.buckets (id, name, public)
