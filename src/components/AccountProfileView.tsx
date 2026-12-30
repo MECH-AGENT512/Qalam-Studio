@@ -49,6 +49,7 @@ export const AccountProfileView: React.FC<AccountProfileViewProps> = ({
     clearAuthError,
     loginWithGoogle,
     loginWithEmail,
+    resetPassword,
     registerWithEmail,
     resendVerificationEmail,
     refreshVerificationStatus,
@@ -130,6 +131,25 @@ export const AccountProfileView: React.FC<AccountProfileViewProps> = ({
       }
     } catch (err) {
       setLocalError(err instanceof Error ? err.message : 'Authentication failed.');
+    } finally {
+      setBusy(false);
+    }
+  };
+  
+  const handleForgotPassword = async () => {
+    setLocalError(null);
+    setStatusMessage(null);
+    clearAuthError();
+    if (!email.trim()) {
+      setLocalError('Pehle upar apna email likho, phir Forgot password dabao.');
+      return;
+    }
+    setBusy(true);
+    try {
+      await resetPassword(email);
+      setStatusMessage('Password reset link tumhare email par bhej diya gaya hai. Inbox check karo.');
+    } catch (err) {
+      setLocalError(err instanceof Error ? err.message : 'Reset email nahi bheja gaya.');
     } finally {
       setBusy(false);
     }
@@ -381,6 +401,16 @@ export const AccountProfileView: React.FC<AccountProfileViewProps> = ({
                 />
               </div>
             </div>
+            
+            {authMode === 'login' && (
+  <button
+    type="button"
+    onClick={handleForgotPassword}
+    className="text-xs font-medium text-blue-600 hover:underline"
+  >
+    Forgot password?
+  </button>
+)}
 
             {authMode === 'register' && (
               <div className="pt-2 space-y-4 border-t border-slate-100 dark:border-slate-800">
