@@ -534,6 +534,12 @@ export const AccountProfileView: React.FC<AccountProfileViewProps> = ({
                 {localError || authError}
               </div>
             )}
+            
+                        {statusMessage && (
+              <div className="rounded-xl border border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/40 p-3 text-xs text-emerald-700 dark:text-emerald-300">
+                {statusMessage}
+              </div>
+            )}
 
             <button
               type="submit"
