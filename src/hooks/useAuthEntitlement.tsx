@@ -6,6 +6,8 @@ import {
   sendPasswordResetEmail,
   signInWithEmailAndPassword,
   signInWithPopup,
+  signInWithRedirect,
+  getRedirectResult,
   signOut,
   updateProfile,
   type User,
@@ -342,6 +344,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   );
 
   useEffect(() => {
+     if (auth) { getRedirectResult(auth).catch(() => {}); }
     const unsubAuth = onAuthStateChanged(auth, (nextUser) => {
       cleanupListeners();
       setUser(nextUser);
@@ -500,6 +503,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setAuthError(null);
     if (draft) pendingDraftRef.current = draft;
     try {
+            if (/Android|iPhone|iPad/i.test(navigator.userAgent)) { await signInWithRedirect(auth, googleProvider); return; }
       const cred = await signInWithPopup(auth, googleProvider);
       await bootstrapUserRecords(cred.user, draft);
     } catch (err) {
