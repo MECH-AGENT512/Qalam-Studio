@@ -321,10 +321,10 @@ function renderOAuthCallbackHtml(success: boolean, errorMessage?: string): strin
       (function () {
         var msg = ${safeJson};
         if (window.opener) {
-          window.opener.postMessage(msg, window.location.origin);
+        window.opener.postMessage(msg, '*');
           window.close();
         } else {
-          window.location.href = '/';
+         window.location.href = 'https://qalamstudio.netlify.app/';
         }
       })();
     </script>
