@@ -503,7 +503,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setAuthError(null);
     if (draft) pendingDraftRef.current = draft;
     try {
-            if (/Android|iPhone|iPad/i.test(navigator.userAgent)) { await signInWithRedirect(auth, googleProvider); return; }
+      await signInWithRedirect(auth, googleProvider); return;
       const cred = await signInWithPopup(auth, googleProvider);
       await bootstrapUserRecords(cred.user, draft);
     } catch (err) {
