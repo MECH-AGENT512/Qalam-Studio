@@ -3,6 +3,7 @@ import {
   createUserWithEmailAndPassword,
   onAuthStateChanged,
   sendEmailVerification,
+  sendPasswordResetEmail,
   signInWithEmailAndPassword,
   signInWithPopup,
   signOut,
@@ -84,6 +85,7 @@ interface AuthContextValue {
   clearAuthError: () => void;
   loginWithGoogle: (draft?: Partial<ProfileDraftInput>) => Promise<void>;
   loginWithEmail: (email: string, password: string) => Promise<void>;
+  resetPassword: (email: string) => Promise<void>;
   registerWithEmail: (email: string, password: string, draft: ProfileDraftInput) => Promise<void>;
   resendVerificationEmail: () => Promise<void>;
   refreshVerificationStatus: () => Promise<boolean>;
@@ -520,6 +522,17 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       throw new Error(formatted);
     }
   };
+  
+  const resetPassword = async (email: string) => {
+    setAuthError(null);
+    try {
+      await sendPasswordResetEmail(auth, email.trim());
+    } catch (err) {
+      const formatted = formatAuthError(err);
+      setAuthError(formatted);
+      throw new Error(formatted);
+    }
+  };
 
   const registerWithEmail = async (email: string, password: string, draft: ProfileDraftInput) => {
     setAuthError(null);
@@ -856,6 +869,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     clearAuthError: () => setAuthError(null),
     loginWithGoogle,
     loginWithEmail,
+    resetPassword,
     registerWithEmail,
     resendVerificationEmail,
     refreshVerificationStatus,
